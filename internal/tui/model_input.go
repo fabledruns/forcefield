@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -12,6 +13,7 @@ import (
 
 	"forcefield/internal/command"
 	"forcefield/internal/recovery"
+	"forcefield/internal/runtime"
 )
 
 // newInput builds the prompt's multi-line text input with Forcefield's
@@ -166,17 +168,84 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectPaletteActive()
 			return m, nil
 		}
-		if m.waiting && !isNewCommand(m.input.Value()) {
-			// A response is already in flight; ignore extra submits
-			// instead of queuing or dropping the in-progress request. /new is
-			// deliberately allowed through so it can safely cancel and replace
-			// a live session.
+
+		inputVal := strings.TrimSpace(expandPastes(m.input.Value(), m.pastes))
+		if inputVal == "" {
 			return m, nil
 		}
+
+		// While a response is in flight, slash commands (e.g. /steer, /pause, /cancel, /status, /new)
+		// are dispatched immediately rather than ignored.
+		if _, isCmd := command.Parse(inputVal); isCmd && m.waiting {
+			started, quit := m.acceptInput()
+			if quit {
+				return m, m.shutdownCmd()
+			}
+			if started {
+				m.attachOrchSink()
+				streamCtx, cancel := context.WithCancelCause(context.Background())
+				if m.session != nil && m.session.TaskID != "" {
+					streamCtx = runtime.WithTaskBinding(streamCtx, runtime.TaskBinding{
+						TaskID:    m.session.TaskID,
+						SessionID: m.session.ID,
+						Store:     taskStoreResolver(),
+					})
+				}
+				stream, err := m.runtime.Stream(
+					streamCtx,
+					m.session.ProviderMessages(),
+				)
+				if err != nil {
+					cancel(nil)
+					m.detachOrchSink()
+					m.waiting = false
+					m.entries = append(m.entries, chatEntry{Role: roleError, Content: fmt.Sprintf("stream failed: %v", err)})
+					m.setNotice(statusError, fmt.Sprintf("stream failed: %v", err))
+					m.refreshTranscript()
+					return m, nil
+				}
+				m.stream = stream
+				m.cancelStream = cancel
+				m.streamGen++
+				m.loadingFrame = 0
+				return m, m.streamPumpCmd()
+			}
+			return m, nil
+		}
+
+		// Mid-stream plain text input while a response is in flight:
+		if m.waiting {
+			if m.session != nil && m.session.TaskID != "" {
+				// Task-bound session: route plain text directly into durable steering queue.
+				taskID := m.session.TaskID
+				store := taskStoreResolver()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				rec, err := store.EnqueueSteering(ctx, taskID, inputVal)
+				m.resetInput()
+				m.suggestions = nil
+				m.suggestionCursor = 0
+				m.layout()
+				if err != nil {
+					m.entries = append(m.entries, chatEntry{
+						Role:    roleError,
+						Content: fmt.Sprintf("failed to enqueue steering: %v", err),
+					})
+					m.setNotice(statusError, fmt.Sprintf("failed to enqueue steering: %v", err))
+				} else {
+					m.Println("Steering directive enqueued (%s): %s", rec.ID, rec.Directive)
+				}
+				m.refreshTranscript()
+				return m, nil
+			}
+			// Non-task session while waiting: ignore extra submits (existing behavior).
+			return m, nil
+		}
+
 		// While the runtime is still initializing (or failed), only the
 		// quit command goes through; everything else gets a notice
 		// instead of a stream that could never start.
-		if task := strings.TrimSpace(m.input.Value()); task != "" && m.startupPhase != startupReady && !isQuitCommand(task) {
+		if m.startupPhase != startupReady && !isQuitCommand(inputVal) {
 			m.status = startupBlocked(m.startupPhase, m.startupErr)
 			return m, nil
 		}
@@ -188,17 +257,25 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		m.ctrlCPausing = false
 		// Re-arm orchestration delivery before stream creation so
 		// the run snapshot's root scope captures the active sink.
 		m.attachOrchSink()
 
-		streamCtx, cancel := context.WithCancel(context.Background())
+		streamCtx, cancel := context.WithCancelCause(context.Background())
+		if m.session != nil && m.session.TaskID != "" {
+			streamCtx = runtime.WithTaskBinding(streamCtx, runtime.TaskBinding{
+				TaskID:    m.session.TaskID,
+				SessionID: m.session.ID,
+				Store:     taskStoreResolver(),
+			})
+		}
 		stream, err := m.runtime.Stream(
 			streamCtx,
 			m.session.ProviderMessages(),
 		)
 		if err != nil {
-			cancel()
+			cancel(nil)
 			m.detachOrchSink()
 			m.waiting = false
 			m.entries = append(m.entries, chatEntry{Role: roleError, Content: fmt.Sprintf("stream failed: %v", err)})

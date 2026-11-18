@@ -12,6 +12,7 @@ import (
 	"forcefield/internal/orchevents"
 	"forcefield/internal/perfmark"
 	"forcefield/internal/permissions"
+	"forcefield/internal/process"
 	"forcefield/internal/recovery"
 	"forcefield/internal/runtime"
 	"forcefield/internal/session"
@@ -144,6 +145,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// active, even if a permission modal currently owns keyboard focus.
 		// Once idle it falls through to the existing quit behavior below.
 		if msg.Type == tea.KeyCtrlC && m.runActive() {
+			if m.ctrlCPausing && time.Since(m.ctrlCTime) > 200*time.Millisecond {
+				process.KillAll()
+				m.quitting = true
+				m.setNotice(statusError, "Emergency abort triggered by second Ctrl+C")
+				return m, m.shutdownCmd()
+			}
+			m.ctrlCPausing = true
+			m.ctrlCTime = time.Now()
 			m.cancelActiveRun()
 			return m, nil
 		}
