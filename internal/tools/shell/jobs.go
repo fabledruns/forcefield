@@ -271,7 +271,7 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 		reaped:    make(chan struct{}),
 		kill:      func() { _ = process.Kill(cmd) },
 	}
-	job.cleanups = append(job.cleanups, func() { release() })
+	job.cleanups = append(job.cleanups, process.DefaultSupervisor().Track(cmd, release, nil))
 	if prepared.Cleanup != nil {
 		job.cleanups = append(job.cleanups, prepared.Cleanup)
 	}

@@ -629,7 +629,8 @@ func (s *server) spawn(exe, dir string, env []string) error {
 	}
 	s.mu.Lock()
 	s.cmd = cmd
-	s.release = process.Track(cmd)
+	trackRelease := process.Track(cmd)
+	s.release = process.DefaultSupervisor().Track(cmd, trackRelease, stdin)
 	s.stdin = stdin
 	s.stdoutR = stdout
 	s.stderrR = stderr

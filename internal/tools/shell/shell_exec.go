@@ -213,7 +213,8 @@ func (s *Shell) ExecuteStream(ctx context.Context, args map[string]any, onChunk 
 	// anything the synchronous Kill misses and anything that would
 	// otherwise outlive us.
 	release := process.Track(cmd)
-	defer release()
+	deregister := process.DefaultSupervisor().Track(cmd, release, nil)
+	defer deregister()
 
 	output := &shellOutput{max: bounds.MaxBytes}
 	pipeDone := make(chan struct{}, 2)
