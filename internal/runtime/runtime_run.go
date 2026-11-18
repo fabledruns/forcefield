@@ -463,6 +463,12 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 				if pinnedStepID == "" {
 					pinnedStepID = t.ActiveStepID
 				}
+				if pinnedStepID == "" && lease != nil {
+					if advTask, advErr := taskStore.AdvanceDAGWithLease(ctx, lease); advErr == nil {
+						t = advTask
+						pinnedStepID = t.ActiveStepID
+					}
+				}
 				if step := t.FindStep(pinnedStepID); step != nil {
 					pinnedStepIntent = step.Intent
 					if step.Progress != nil {
@@ -621,7 +627,9 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		if len(response.ToolCalls) == 0 {
 			if hasBinding && binding.TaskID != "" {
 				isStepComplete := false
+				var currentTask *task.PersistentTask
 				if t, err := taskStore.Load(binding.TaskID); err == nil {
+					currentTask = t
 					if step := t.FindStep(pinnedStepID); step != nil {
 						if step.Status == task.StepComplete {
 							isStepComplete = true
@@ -642,7 +650,32 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 					})
 					return
 				}
-				settleRun(task.RunCompleted, task.ExitOK, "step verification complete")
+
+				// Step completed! Advance DAG to next ready step
+				if lease != nil {
+					if advanced, advErr := taskStore.AdvanceDAGWithLease(ctx, lease); advErr == nil {
+						currentTask = advanced
+					}
+				}
+				dagComplete := false
+				if currentTask != nil {
+					dagComplete, _ = task.IsDAGComplete(currentTask.Steps)
+				}
+				if dagComplete || (currentTask != nil && len(currentTask.Steps) == 0) {
+					settleRun(task.RunCompleted, task.ExitOK, "all task steps complete")
+					status := task.StatusVerified
+					state.SetStatus(status)
+					emit(Event{
+						Type:      EventDone,
+						Response:  &response,
+						Status:    status,
+						TaskState: snapshotPtr(state),
+					})
+					return
+				}
+
+				// More steps remain in DAG: yield cleanly so next run or step can proceed
+				settleRun(task.RunYieldedBudget, task.ExitOK, "step verification complete; advancing to next step")
 				status := task.StatusVerified
 				state.SetStatus(status)
 				emit(Event{
@@ -744,6 +777,21 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 				if errors.Is(evalErr, task.ErrIntentMismatch) || errors.Is(evalErr, task.ErrStepNotFound) {
 					emit(Event{Type: EventError, Err: evalErr, TaskState: snapshotPtr(state)})
 					return
+				}
+			}
+
+			// Stage 6: Intent-Switching on Verification Failure
+			if pinnedStepIntent == task.IntentImplementation &&
+				((evidence.Verification.Executed && evidence.Verification.HasExitCode && evidence.Verification.ExitCode != 0) ||
+					(evidence.Tests != nil && evidence.Tests.RanTests && evidence.Tests.FailingCount > 0)) {
+				if lease != nil {
+					dec, repaired, repErr := taskStore.DiagnoseAndRepairStepWithLease(ctx, lease, pinnedStepID, evidence, nil)
+					if repErr == nil {
+						updatedTask = repaired
+						if dec.Strategy == task.StrategySwitchToDebug {
+							pinnedStepIntent = task.IntentDebugging
+						}
+					}
 				}
 			}
 		}
