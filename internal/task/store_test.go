@@ -1,0 +1,565 @@
+package task_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"forcefield/internal/task"
+)
+
+func TestTaskStore_CreateAndLoad(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskItem := task.NewTask("Refactor Auth Engine", "Migrate authentication to token-based claims")
+	taskItem.Budget.MaxRuns = 5
+	taskItem.Steps = append(taskItem.Steps, task.PlanStep{
+		ID:          "step-1",
+		Title:       "Audit existing handlers",
+		Intent:      task.IntentResearch,
+		Status:      task.StepPending,
+		TargetFiles: []string{"auth/handler.go"},
+	})
+
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("failed to save task: %v", err)
+	}
+
+	loaded, err := store.Load(taskItem.ID)
+	if err != nil {
+		t.Fatalf("failed to load task: %v", err)
+	}
+
+	if loaded.ID != taskItem.ID {
+		t.Errorf("expected ID %s, got %s", taskItem.ID, loaded.ID)
+	}
+	if loaded.Title != taskItem.Title {
+		t.Errorf("expected Title %s, got %s", taskItem.Title, loaded.Title)
+	}
+	if loaded.Objective != taskItem.Objective {
+		t.Errorf("expected Objective %s, got %s", taskItem.Objective, loaded.Objective)
+	}
+	if loaded.Status != task.TaskPending {
+		t.Errorf("expected Status %s, got %s", task.TaskPending, loaded.Status)
+	}
+	if loaded.Budget.MaxRuns != 5 {
+		t.Errorf("expected MaxRuns 5, got %d", loaded.Budget.MaxRuns)
+	}
+	if len(loaded.Steps) != 1 {
+		t.Fatalf("expected 1 step, got %d", len(loaded.Steps))
+	}
+	if loaded.Steps[0].ID != "step-1" {
+		t.Errorf("expected step ID step-1, got %s", loaded.Steps[0].ID)
+	}
+}
+
+func TestTaskStore_AtomicSave_OverwritesCleanly(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskItem := task.NewTask("Initial Task", "Initial Objective")
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("initial save failed: %v", err)
+	}
+
+	// Update task
+	taskItem.Status = task.TaskRunning
+	taskItem.ActiveRunID = "run-001"
+	taskItem.Steps = append(taskItem.Steps, task.PlanStep{
+		ID:     "step-1",
+		Title:  "Step 1",
+		Intent: task.IntentImplementation,
+		Status: task.StepRunning,
+	})
+
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("update save failed: %v", err)
+	}
+
+	loaded, err := store.Load(taskItem.ID)
+	if err != nil {
+		t.Fatalf("load updated task failed: %v", err)
+	}
+
+	if loaded.Status != task.TaskRunning {
+		t.Errorf("expected status %s, got %s", task.TaskRunning, loaded.Status)
+	}
+	if loaded.ActiveRunID != "run-001" {
+		t.Errorf("expected active run ID run-001, got %s", loaded.ActiveRunID)
+	}
+	if len(loaded.Steps) != 1 {
+		t.Fatalf("expected 1 step, got %d", len(loaded.Steps))
+	}
+}
+
+func TestTaskStore_CorruptedFile_DoesNotCrashAndLeavesFileIntact(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskID := "task-corrupted"
+	filePath, err := store.TaskPath(taskID)
+	if err != nil {
+		t.Fatalf("TaskPath failed: %v", err)
+	}
+
+	garbage := []byte(`{"id": "task-corrupted", "title": "Incomplete JSON...`)
+	if err := os.WriteFile(filePath, garbage, 0o600); err != nil {
+		t.Fatalf("write garbage file failed: %v", err)
+	}
+
+	_, err = store.Load(taskID)
+	if err == nil {
+		t.Fatal("expected Load to fail on corrupted file, but succeeded")
+	}
+	if !errors.Is(err, task.ErrCorruptTask) {
+		t.Errorf("expected ErrCorruptTask, got: %v", err)
+	}
+
+	// Invariant: Corrupted file must NEVER be overwritten, truncated, or removed
+	diskData, readErr := os.ReadFile(filePath)
+	if readErr != nil {
+		t.Fatalf("file was removed or became unreadable: %v", readErr)
+	}
+	if string(diskData) != string(garbage) {
+		t.Fatalf("file content was modified! got %q, expected %q", string(diskData), string(garbage))
+	}
+}
+
+func TestTaskStore_ListAndListCorrupt(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	// Create 2 healthy tasks
+	task1 := task.NewTaskWithID("task-01", "Task 1", "Obj 1")
+	task2 := task.NewTaskWithID("task-02", "Task 2", "Obj 2")
+	if err := store.Save(task1); err != nil {
+		t.Fatalf("save task1 failed: %v", err)
+	}
+	if err := store.Save(task2); err != nil {
+		t.Fatalf("save task2 failed: %v", err)
+	}
+
+	// Create 1 corrupted task file
+	corruptPath := filepath.Join(tempDir, "task-corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{ not valid json`), 0o600); err != nil {
+		t.Fatalf("write corrupt file failed: %v", err)
+	}
+
+	// Create 1 temporary file that should be ignored during listing
+	tmpPath := filepath.Join(tempDir, "task-03.json.tmp-12345")
+	if err := os.WriteFile(tmpPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write tmp file failed: %v", err)
+	}
+
+	tasks, corruptList, err := store.ListCorrupt()
+	if err != nil {
+		t.Fatalf("ListCorrupt failed: %v", err)
+	}
+
+	if len(tasks) != 2 {
+		t.Errorf("expected 2 healthy tasks, got %d", len(tasks))
+	}
+	if len(corruptList) != 1 {
+		t.Errorf("expected 1 corrupt file, got %d", len(corruptList))
+	}
+	if len(corruptList) > 0 && corruptList[0].Path != corruptPath {
+		t.Errorf("expected corrupt path %s, got %s", corruptPath, corruptList[0].Path)
+	}
+
+	// Plain List() should return healthy tasks without error
+	plainTasks, err := store.List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(plainTasks) != 2 {
+		t.Errorf("expected 2 tasks from List(), got %d", len(plainTasks))
+	}
+}
+
+func TestTaskStore_UnsupportedVersion(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskID := "task-future"
+	filePath, _ := store.TaskPath(taskID)
+
+	futureJSON := []byte(`{
+		"version": 999,
+		"id": "task-future",
+		"title": "Future Task",
+		"objective": "From the future",
+		"status": "pending"
+	}`)
+	if err := os.WriteFile(filePath, futureJSON, 0o600); err != nil {
+		t.Fatalf("write future file failed: %v", err)
+	}
+
+	// Load must reject unsupported future version
+	_, err := store.Load(taskID)
+	if err == nil {
+		t.Fatal("expected Load to fail on future version, but succeeded")
+	}
+	if !errors.Is(err, task.ErrUnsupportedVersion) {
+		t.Errorf("expected ErrUnsupportedVersion, got: %v", err)
+	}
+
+	// Save must refuse to overwrite an unsupported future version on disk
+	localTask := task.NewTaskWithID(taskID, "Attempt Overwrite", "Attempt Objective")
+	err = store.Save(localTask)
+	if err == nil {
+		t.Fatal("expected Save to refuse overwriting future version, but succeeded")
+	}
+	if !errors.Is(err, task.ErrUnsupportedVersion) {
+		t.Errorf("expected ErrUnsupportedVersion on save refusal, got: %v", err)
+	}
+}
+
+func TestTaskStore_Migration_V0ToV1(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskID := "task-legacy"
+	filePath, _ := store.TaskPath(taskID)
+
+	// v0 record without version or with version: 0
+	legacyJSON := []byte(`{
+		"id": "task-legacy",
+		"title": "Legacy Task",
+		"objective": "Legacy Objective",
+		"status": "pending"
+	}`)
+	if err := os.WriteFile(filePath, legacyJSON, 0o600); err != nil {
+		t.Fatalf("write legacy file failed: %v", err)
+	}
+
+	loaded, err := store.Load(taskID)
+	if err != nil {
+		t.Fatalf("failed to load legacy task: %v", err)
+	}
+
+	if loaded.Version != task.CurrentSchemaVersion {
+		t.Errorf("expected version migrated to %d, got %d", task.CurrentSchemaVersion, loaded.Version)
+	}
+	if loaded.Budget.MaxRuns == 0 {
+		t.Errorf("expected default budget populated, got MaxRuns 0")
+	}
+	if loaded.Steps == nil {
+		t.Error("expected non-nil Steps slice")
+	}
+	if loaded.Runs == nil {
+		t.Error("expected non-nil Runs slice")
+	}
+	if loaded.Steering == nil {
+		t.Error("expected non-nil Steering slice")
+	}
+}
+
+func TestTaskStore_Delete(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskItem := task.NewTask("To Be Deleted", "Objective")
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+
+	// Create a dummy auxiliary file in the task's directory
+	blobsDir, err := store.BlobsDir(taskItem.ID)
+	if err != nil {
+		t.Fatalf("BlobsDir failed: %v", err)
+	}
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		t.Fatalf("mkdir blobs failed: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(blobsDir, "dummy"), []byte("blob"), 0o600)
+
+	if err := store.Delete(taskItem.ID); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+
+	_, err = store.Load(taskItem.ID)
+	if err == nil {
+		t.Fatal("expected Load after Delete to fail, but succeeded")
+	}
+	if !errors.Is(err, task.ErrTaskNotFound) {
+		t.Errorf("expected ErrTaskNotFound, got: %v", err)
+	}
+
+	// Deleting again should return ErrTaskNotFound
+	if err := store.Delete(taskItem.ID); !errors.Is(err, task.ErrTaskNotFound) {
+		t.Errorf("expected ErrTaskNotFound on repeated delete, got: %v", err)
+	}
+}
+
+func TestTaskStore_InvalidID(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	invalidIDs := []string{
+		"",
+		"../escape",
+		"foo/bar",
+		`foo\bar`,
+		".",
+		"..",
+		"very-long-id-" + string(make([]byte, 200)),
+	}
+
+	for _, id := range invalidIDs {
+		t.Run("invalid_id_"+id, func(t *testing.T) {
+			_, err := store.Load(id)
+			if err == nil {
+				t.Errorf("expected Load to fail for ID %q, but succeeded", id)
+			}
+			if !errors.Is(err, task.ErrInvalidTaskID) {
+				t.Errorf("expected ErrInvalidTaskID for ID %q, got: %v", id, err)
+			}
+
+			invalidTask := &task.PersistentTask{
+				Version:   task.CurrentSchemaVersion,
+				ID:        id,
+				Title:     "Title",
+				Objective: "Objective",
+				Status:    task.TaskPending,
+			}
+			err = store.Save(invalidTask)
+			if err == nil {
+				t.Errorf("expected Save to fail for ID %q, but succeeded", id)
+			}
+			if !errors.Is(err, task.ErrInvalidTaskID) {
+				t.Errorf("expected ErrInvalidTaskID on Save for ID %q, got: %v", id, err)
+			}
+		})
+	}
+}
+
+func TestTaskStore_Probe(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	if err := store.Probe(); err != nil {
+		t.Fatalf("Probe failed on writable directory: %v", err)
+	}
+}
+
+func TestTaskStore_ConcurrentSaves(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	const workers = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := "concurrent-task-" + string(rune('a'+idx))
+			taskItem := task.NewTaskWithID(id, "Concurrent Task", "Objective")
+			if err := store.Save(taskItem); err != nil {
+				errCh <- err
+				return
+			}
+			loaded, err := store.Load(id)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if loaded.ID != id {
+				errCh <- errors.New("loaded ID mismatch")
+			}
+		}(i)
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent save error: %v", err)
+	}
+
+	list, err := store.List()
+	if err != nil {
+		t.Fatalf("List after concurrent saves failed: %v", err)
+	}
+	if len(list) != workers {
+		t.Errorf("expected %d tasks, got %d", workers, len(list))
+	}
+}
+
+func TestPersistentTask_Clone_Isolation(t *testing.T) {
+	taskItem := task.NewTask("Original", "Objective")
+	taskItem.Usage.ToolCallCounts["edit_file"] = 5
+	taskItem.Steps = append(taskItem.Steps, task.PlanStep{
+		ID:          "step-1",
+		Title:       "Step 1",
+		TargetFiles: []string{"file1.go"},
+		Evidence: task.StepEvidence{
+			Discoveries: []string{"disc1"},
+		},
+	})
+	now := time.Now()
+	taskItem.Steering = append(taskItem.Steering, task.SteeringRecord{
+		ID:         "st-1",
+		Directive:  "do something",
+		InjectedAt: &now,
+	})
+
+	cloned := taskItem.Clone()
+
+	// Mutate clone
+	cloned.Title = "Mutated"
+	cloned.Usage.ToolCallCounts["edit_file"] = 99
+	cloned.Steps[0].TargetFiles[0] = "mutated.go"
+	cloned.Steps[0].Evidence.Discoveries[0] = "mutated-discovery"
+	*cloned.Steering[0].InjectedAt = now.Add(1 * time.Hour)
+
+	// Verify original is intact
+	if taskItem.Title != "Original" {
+		t.Errorf("original title was mutated to %s", taskItem.Title)
+	}
+	if taskItem.Usage.ToolCallCounts["edit_file"] != 5 {
+		t.Errorf("original tool count was mutated to %d", taskItem.Usage.ToolCallCounts["edit_file"])
+	}
+	if taskItem.Steps[0].TargetFiles[0] != "file1.go" {
+		t.Errorf("original target file was mutated to %s", taskItem.Steps[0].TargetFiles[0])
+	}
+	if taskItem.Steps[0].Evidence.Discoveries[0] != "disc1" {
+		t.Errorf("original discovery was mutated to %s", taskItem.Steps[0].Evidence.Discoveries[0])
+	}
+	if !taskItem.Steering[0].InjectedAt.Equal(now) {
+		t.Errorf("original steering injected_at was mutated")
+	}
+}
+
+func TestPersistentTask_Validate(t *testing.T) {
+	taskItem := task.NewTask("Valid Task", "Valid Objective")
+	if err := taskItem.Validate(); err != nil {
+		t.Fatalf("expected valid task to pass Validate(), got: %v", err)
+	}
+
+	// Missing title
+	taskItem.Title = ""
+	if err := taskItem.Validate(); err == nil {
+		t.Error("expected error on empty title, got nil")
+	}
+	taskItem.Title = "Valid"
+
+	// Missing objective
+	taskItem.Objective = ""
+	if err := taskItem.Validate(); err == nil {
+		t.Error("expected error on empty objective, got nil")
+	}
+	taskItem.Objective = "Valid"
+
+	// Duplicate step ID
+	taskItem.Steps = []task.PlanStep{
+		{ID: "step-dup", Title: "A", Intent: task.IntentResearch, Status: task.StepPending},
+		{ID: "step-dup", Title: "B", Intent: task.IntentImplementation, Status: task.StepPending},
+	}
+	if err := taskItem.Validate(); err == nil {
+		t.Error("expected error on duplicate step IDs, got nil")
+	}
+}
+
+func TestTaskStore_InterruptedWrite_LeftoverTempFileDoesNotAffectLoadOrList(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskItem := task.NewTask("Stable Task", "Stable Objective")
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+
+	// Simulate an interrupted write that left a partial .tmp-* file behind
+	interruptedTmpFile := filepath.Join(tempDir, taskItem.ID+".json.tmp-interrupted999")
+	if err := os.WriteFile(interruptedTmpFile, []byte(`{"id": "broken...`), 0o600); err != nil {
+		t.Fatalf("write interrupted tmp file failed: %v", err)
+	}
+
+	// Loading the task should load the intact canonical file without error
+	loaded, err := store.Load(taskItem.ID)
+	if err != nil {
+		t.Fatalf("Load failed despite valid canonical file: %v", err)
+	}
+	if loaded.Title != "Stable Task" {
+		t.Errorf("expected Title %q, got %q", "Stable Task", loaded.Title)
+	}
+
+	// Listing should list the 1 healthy task and ignore the leftover .tmp-* file
+	list, corrupt, err := store.ListCorrupt()
+	if err != nil {
+		t.Fatalf("ListCorrupt failed: %v", err)
+	}
+	if len(list) != 1 {
+		t.Errorf("expected 1 task in list, got %d", len(list))
+	}
+	if len(corrupt) != 0 {
+		t.Errorf("expected 0 corrupt entries (tmp file should be ignored), got %d", len(corrupt))
+	}
+
+	// Saving again should succeed and replace cleanly despite existing orphan temp files
+	taskItem.Title = "Updated Stable Task"
+	if err := store.Save(taskItem); err != nil {
+		t.Fatalf("subsequent save failed: %v", err)
+	}
+	reloaded, err := store.Load(taskItem.ID)
+	if err != nil {
+		t.Fatalf("reload after save failed: %v", err)
+	}
+	if reloaded.Title != "Updated Stable Task" {
+		t.Errorf("expected updated title %q, got %q", "Updated Stable Task", reloaded.Title)
+	}
+}
+
+func TestTaskStore_IncompleteRecord_RecoversGracefully(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskID := "task-sparse"
+	filePath, _ := store.TaskPath(taskID)
+
+	// Minimal record omitting optional fields (steps, runs, steering, usage, budget)
+	sparseJSON := []byte(`{
+		"version": 1,
+		"id": "task-sparse",
+		"title": "Sparse Task",
+		"objective": "Sparse Objective",
+		"status": "pending"
+	}`)
+	if err := os.WriteFile(filePath, sparseJSON, 0o600); err != nil {
+		t.Fatalf("write sparse file failed: %v", err)
+	}
+
+	loaded, err := store.Load(taskID)
+	if err != nil {
+		t.Fatalf("failed to load sparse task: %v", err)
+	}
+
+	// Verify defaults were populated safely
+	if loaded.Steps == nil {
+		t.Error("expected non-nil Steps slice")
+	}
+	if loaded.Runs == nil {
+		t.Error("expected non-nil Runs slice")
+	}
+	if loaded.Steering == nil {
+		t.Error("expected non-nil Steering slice")
+	}
+	if loaded.Usage.ToolCallCounts == nil {
+		t.Error("expected non-nil ToolCallCounts map")
+	}
+	if loaded.Budget.MaxRuns == 0 {
+		t.Errorf("expected default budget populated, got 0")
+	}
+
+	// Validating the recovered task must succeed
+	if err := loaded.Validate(); err != nil {
+		t.Errorf("recovered sparse task failed validation: %v", err)
+	}
+}
+
