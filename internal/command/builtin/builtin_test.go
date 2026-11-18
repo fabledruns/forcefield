@@ -9,6 +9,7 @@ import (
 	"forcefield/internal/providers"
 	"forcefield/internal/session"
 	"forcefield/internal/skills"
+	"forcefield/internal/task"
 )
 
 // fakeContext is a minimal in-memory command.Context, used to test
@@ -57,6 +58,19 @@ type fakeContext struct {
 
 	skillCatalog []skills.Skill
 	skillBodies  map[string]string
+	taskID       string
+	tasks        map[string]*task.PersistentTask
+	steeringRec  *task.SteeringRecord
+	pausedReason string
+	resumed      bool
+	bindTaskID   string
+
+	pauseErr   error
+	resumeErr  error
+	steerErr   error
+	detailsErr error
+	listErr    error
+	bindErr    error
 
 	mcpServers []command.MCPServerInfo
 	mcpTest    command.MCPTestResult
@@ -298,6 +312,74 @@ func (f *fakeContext) MCPTestServer(name string) (command.MCPTestResult, error) 
 		return command.MCPTestResult{}, f.mcpTestErr
 	}
 	return f.mcpTest, nil
+}
+
+func (f *fakeContext) TaskID() string {
+	if f.taskID != "" {
+		return f.taskID
+	}
+	return f.stats.TaskID
+}
+
+func (f *fakeContext) BindTask(taskID string) error {
+	f.bindTaskID = taskID
+	if f.bindErr != nil {
+		return f.bindErr
+	}
+	f.taskID = taskID
+	return nil
+}
+
+func (f *fakeContext) PauseTask(reason string) error {
+	f.pausedReason = reason
+	return f.pauseErr
+}
+
+func (f *fakeContext) ResumeTask() error {
+	f.resumed = true
+	return f.resumeErr
+}
+
+func (f *fakeContext) SteerTask(directive string) (*task.SteeringRecord, error) {
+	if f.steerErr != nil {
+		return nil, f.steerErr
+	}
+	if f.steeringRec != nil {
+		return f.steeringRec, nil
+	}
+	return &task.SteeringRecord{
+		ID:        "steer-123",
+		Directive: directive,
+		Status:    task.SteeringPending,
+	}, nil
+}
+
+func (f *fakeContext) TaskDetails(taskID string) (*task.PersistentTask, error) {
+	if f.detailsErr != nil {
+		return nil, f.detailsErr
+	}
+	if taskID == "" {
+		taskID = f.taskID
+	}
+	if f.tasks != nil {
+		if t, ok := f.tasks[taskID]; ok {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("task %s not found", taskID)
+}
+
+func (f *fakeContext) ListTasks() ([]task.PersistentTask, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var res []task.PersistentTask
+	for _, t := range f.tasks {
+		if t != nil {
+			res = append(res, *t)
+		}
+	}
+	return res, nil
 }
 
 func TestExit(t *testing.T) {

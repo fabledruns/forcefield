@@ -32,6 +32,9 @@ func (Status) Execute(ctx command.Context, _ []string) error {
 	} else {
 		ctx.Println("Session:   %s", stats.ID)
 	}
+	if stats.TaskID != "" {
+		ctx.Println("Task:      %s", stats.TaskID)
+	}
 	ctx.Println("Messages:  %d (~%s of context)", stats.Messages, humanBytes(stats.Chars))
 
 	// Surface a persisted-save failure only when one is recorded; the

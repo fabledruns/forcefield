@@ -5,6 +5,7 @@ import (
 	"forcefield/internal/providers"
 	"forcefield/internal/session"
 	"forcefield/internal/skills"
+	"forcefield/internal/task"
 )
 
 // SessionStats summarizes the active conversation without exposing a
@@ -24,6 +25,8 @@ type SessionStats struct {
 	// PlanStatus is the accepted plan's status (draft, building, done,
 	// partial), empty when the session has no plan.
 	PlanStatus string
+	// TaskID is the active persistent task identifier if bound, empty if unbound.
+	TaskID string
 }
 
 // AgentSummary describes one specialised agent for listings.
@@ -165,6 +168,20 @@ type Context interface {
 	// initialization handshake and tool discovery, reports the tools,
 	// and shuts the server down.
 	MCPTestServer(name string) (MCPTestResult, error)
+	// TaskID reports the active persistent task identifier if bound, or "" if unbound.
+	TaskID() string
+	// BindTask binds the active conversation session to taskID.
+	BindTask(taskID string) error
+	// PauseTask pauses execution of the active task with reason.
+	PauseTask(reason string) error
+	// ResumeTask resumes execution of the active task with a fresh execution lease.
+	ResumeTask() error
+	// SteerTask enqueues a steering directive for the active task.
+	SteerTask(directive string) (*task.SteeringRecord, error)
+	// TaskDetails loads the persistent task state for taskID (or active task if empty).
+	TaskDetails(taskID string) (*task.PersistentTask, error)
+	// ListTasks lists all persistent tasks in the project store.
+	ListTasks() ([]task.PersistentTask, error)
 }
 
 // Command is a slash command.

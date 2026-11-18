@@ -9,6 +9,7 @@ import (
 	"forcefield/internal/providers"
 	"forcefield/internal/session"
 	"forcefield/internal/skills"
+	"forcefield/internal/task"
 )
 
 // fakeContext is an in-memory Context used across tests in this package.
@@ -127,6 +128,17 @@ func (f *fakeContext) MCPAddServer(string, string, []string) error { return nil 
 func (f *fakeContext) MCPRemoveServer(string) error                { return nil }
 func (f *fakeContext) MCPSetServerEnabled(string, bool) error      { return nil }
 func (f *fakeContext) MCPTestServer(string) (MCPTestResult, error) { return MCPTestResult{}, nil }
+func (f *fakeContext) TaskID() string                              { return "" }
+func (f *fakeContext) BindTask(string) error                       { return nil }
+func (f *fakeContext) PauseTask(string) error                      { return nil }
+func (f *fakeContext) ResumeTask() error                           { return nil }
+func (f *fakeContext) SteerTask(directive string) (*task.SteeringRecord, error) {
+	return &task.SteeringRecord{ID: "steer-test", Directive: directive, Status: task.SteeringPending}, nil
+}
+func (f *fakeContext) TaskDetails(string) (*task.PersistentTask, error) {
+	return &task.PersistentTask{ID: "test-task", Status: task.TaskRunning}, nil
+}
+func (f *fakeContext) ListTasks() ([]task.PersistentTask, error) { return nil, nil }
 
 // echoCommand records the args it was called with and can be told to fail.
 type echoCommand struct {
