@@ -1039,6 +1039,11 @@ func (s *Store) FinishRun(
 
 	switch outcome {
 	case RunCompleted:
+		if len(t.Steps) > 0 {
+			if complete, incomplete := IsDAGComplete(t.Steps); !complete {
+				return nil, fmt.Errorf("%w: steps %v are not complete", ErrIncompletePlanCompletion, incomplete)
+			}
+		}
 		t.Status = TaskComplete
 	case RunYieldedBudget, RunYieldedStalled:
 		t.Status = TaskPaused
@@ -1917,6 +1922,251 @@ func PauseTask(ctx context.Context, taskID, reason string) error {
 // CancelTask cancels a task using DefaultStore.
 func CancelTask(ctx context.Context, taskID, reason string) error {
 	return DefaultStore().CancelTask(ctx, taskID, reason)
+}
+
+// -------------------------------------------------------------------------
+// Plan Repair & DAG Engine (Stage 6)
+// -------------------------------------------------------------------------
+
+// RepairPlan applies an evaluated RepairDecision to a task under Tier 1 lock.
+func (s *Store) RepairPlan(
+	ctx context.Context,
+	taskID string,
+	decision RepairDecision,
+	newSteps []PlanStep,
+) (*PersistentTask, error) {
+	if !validID(taskID) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("acquiring data lock to repair plan on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("loading task %s to repair plan: %w", taskID, err)
+	}
+
+	repaired, err := ApplyPlanRepair(t, decision, newSteps)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.Save(repaired); err != nil {
+		return nil, fmt.Errorf("saving repaired task %s: %w", taskID, err)
+	}
+	return repaired, nil
+}
+
+// RepairPlanWithLease applies an evaluated RepairDecision to a task using an existing execution lease.
+func (s *Store) RepairPlanWithLease(
+	ctx context.Context,
+	lease *ExecutionLease,
+	decision RepairDecision,
+	newSteps []PlanStep,
+) (*PersistentTask, error) {
+	if lease == nil || !lease.IsValid() {
+		return nil, errors.New("valid execution lease required to repair plan")
+	}
+	taskID := lease.TaskID()
+
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("acquiring data lock to repair plan on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("loading task %s to repair plan: %w", taskID, err)
+	}
+
+	repaired, err := ApplyPlanRepair(t, decision, newSteps)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.Save(repaired); err != nil {
+		return nil, fmt.Errorf("saving repaired task %s: %w", taskID, err)
+	}
+	return repaired, nil
+}
+
+// AdvanceDAG recalculates step readiness and advances the active step to the next ready step.
+func (s *Store) AdvanceDAG(
+	ctx context.Context,
+	taskID string,
+) (*PersistentTask, error) {
+	if !validID(taskID) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("acquiring data lock to advance DAG on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("loading task %s to advance DAG: %w", taskID, err)
+	}
+
+	updatedSteps, err := RecalculateStepReadiness(t.Steps)
+	if err != nil {
+		return nil, fmt.Errorf("recalculating readiness on %s: %w", taskID, err)
+	}
+	t.Steps = updatedSteps
+
+	nextReady := FindNextReadyStep(t.Steps)
+	if nextReady != nil {
+		t.ActiveStepID = nextReady.ID
+		if t.Status == TaskPending {
+			t.Status = TaskRunning
+		}
+	} else {
+		if complete, _ := IsDAGComplete(t.Steps); complete {
+			t.Status = TaskComplete
+			t.ActiveStepID = ""
+		}
+	}
+
+	t.UpdatedAt = time.Now()
+	if err := s.Save(t); err != nil {
+		return nil, fmt.Errorf("saving advanced task %s: %w", taskID, err)
+	}
+	return t, nil
+}
+
+// AdvanceDAGWithLease recalculates step readiness and advances active step using an existing lease.
+func (s *Store) AdvanceDAGWithLease(
+	ctx context.Context,
+	lease *ExecutionLease,
+) (*PersistentTask, error) {
+	if lease == nil || !lease.IsValid() {
+		return nil, errors.New("valid execution lease required to advance DAG")
+	}
+	taskID := lease.TaskID()
+
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("acquiring data lock to advance DAG on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("loading task %s to advance DAG: %w", taskID, err)
+	}
+
+	updatedSteps, err := RecalculateStepReadiness(t.Steps)
+	if err != nil {
+		return nil, fmt.Errorf("recalculating readiness on %s: %w", taskID, err)
+	}
+	t.Steps = updatedSteps
+
+	nextReady := FindNextReadyStep(t.Steps)
+	if nextReady != nil {
+		t.ActiveStepID = nextReady.ID
+		if t.Status == TaskPending {
+			t.Status = TaskRunning
+		}
+	} else {
+		if complete, _ := IsDAGComplete(t.Steps); complete {
+			t.Status = TaskComplete
+			t.ActiveStepID = ""
+		}
+	}
+
+	t.UpdatedAt = time.Now()
+	if err := s.Save(t); err != nil {
+		return nil, fmt.Errorf("saving advanced task %s: %w", taskID, err)
+	}
+	return t, nil
+}
+
+// DiagnoseAndRepairStep diagnoses a step failure, evaluates a repair strategy, and applies the repair.
+func (s *Store) DiagnoseAndRepairStep(
+	ctx context.Context,
+	taskID, stepID string,
+	ev TurnEvidence,
+	newSteps []PlanStep,
+) (RepairDecision, *PersistentTask, error) {
+	if !validID(taskID) {
+		return RepairDecision{}, nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return RepairDecision{}, nil, fmt.Errorf("acquiring data lock to diagnose and repair on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return RepairDecision{}, nil, fmt.Errorf("loading task %s to diagnose and repair: %w", taskID, err)
+	}
+
+	step, _ := FindStepByID(t.Steps, stepID)
+	if step == nil {
+		return RepairDecision{}, nil, fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
+	}
+
+	diag := DiagnoseStepFailure(step, ev, nil, nil, t.Steps, &t.Budget)
+	decision := EvaluateRepairStrategy(diag, t)
+
+	repaired, err := ApplyPlanRepair(t, decision, newSteps)
+	if err != nil {
+		return decision, nil, err
+	}
+
+	if err := s.Save(repaired); err != nil {
+		return decision, nil, fmt.Errorf("saving repaired task %s: %w", taskID, err)
+	}
+	return decision, repaired, nil
+}
+
+// DiagnoseAndRepairStepWithLease diagnoses and repairs a step using an existing execution lease.
+func (s *Store) DiagnoseAndRepairStepWithLease(
+	ctx context.Context,
+	lease *ExecutionLease,
+	stepID string,
+	ev TurnEvidence,
+	newSteps []PlanStep,
+) (RepairDecision, *PersistentTask, error) {
+	if lease == nil || !lease.IsValid() {
+		return RepairDecision{}, nil, errors.New("valid execution lease required to diagnose and repair step")
+	}
+	taskID := lease.TaskID()
+
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return RepairDecision{}, nil, fmt.Errorf("acquiring data lock to diagnose and repair on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return RepairDecision{}, nil, fmt.Errorf("loading task %s to diagnose and repair: %w", taskID, err)
+	}
+
+	step, _ := FindStepByID(t.Steps, stepID)
+	if step == nil {
+		return RepairDecision{}, nil, fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
+	}
+
+	diag := DiagnoseStepFailure(step, ev, nil, nil, t.Steps, &t.Budget)
+	decision := EvaluateRepairStrategy(diag, t)
+
+	repaired, err := ApplyPlanRepair(t, decision, newSteps)
+	if err != nil {
+		return decision, nil, err
+	}
+
+	if err := s.Save(repaired); err != nil {
+		return decision, nil, fmt.Errorf("saving repaired task %s: %w", taskID, err)
+	}
+	return decision, repaired, nil
 }
 
 // -------------------------------------------------------------------------
