@@ -506,6 +506,8 @@ type PersistentTask struct {
 	Runs               []TaskRunRecord           `json:"runs"`
 	Steering           []SteeringRecord          `json:"steering"`
 	UnknownTokenAudits []UnknownTokenAuditRecord `json:"unknown_token_audits,omitempty"`
+	PlanHistory        []PlanRevision            `json:"plan_history,omitempty"`
+	RepairHistory      []RepairDecision          `json:"repair_history,omitempty"`
 }
 
 // NewTask initializes a new PersistentTask with a generated UUID.
@@ -532,6 +534,8 @@ func NewTaskWithID(id, title, objective string) *PersistentTask {
 		Runs:               make([]TaskRunRecord, 0),
 		Steering:           make([]SteeringRecord, 0),
 		UnknownTokenAudits: make([]UnknownTokenAuditRecord, 0),
+		PlanHistory:        make([]PlanRevision, 0),
+		RepairHistory:      make([]RepairDecision, 0),
 	}
 }
 
@@ -594,6 +598,95 @@ func (t *PersistentTask) Validate() error {
 	return nil
 }
 
+// clonePlanSteps creates an independent deep copy of a slice of PlanStep,
+// cloning all nested slices, maps, audit records, checkpoints, and progress objects.
+func clonePlanSteps(steps []PlanStep) []PlanStep {
+	if steps == nil {
+		return nil
+	}
+	out := make([]PlanStep, len(steps))
+	for i, s := range steps {
+		stepCopy := s
+		if s.Dependencies != nil {
+			stepCopy.Dependencies = append([]string(nil), s.Dependencies...)
+		}
+		if s.TargetFiles != nil {
+			stepCopy.TargetFiles = append([]string(nil), s.TargetFiles...)
+		}
+		if s.ModifiedFiles != nil {
+			stepCopy.ModifiedFiles = append([]string(nil), s.ModifiedFiles...)
+		}
+		if s.Evidence.FileHashes != nil {
+			stepCopy.Evidence.FileHashes = make(map[string]string, len(s.Evidence.FileHashes))
+			for k, v := range s.Evidence.FileHashes {
+				stepCopy.Evidence.FileHashes[k] = v
+			}
+		}
+		if s.Evidence.Discoveries != nil {
+			stepCopy.Evidence.Discoveries = append([]string(nil), s.Evidence.Discoveries...)
+		}
+		if s.Evidence.VerificationCmd != nil {
+			stepCopy.Evidence.VerificationCmd = append([]string(nil), s.Evidence.VerificationCmd...)
+		}
+		if s.Evidence.ExecutedArgs != nil {
+			stepCopy.Evidence.ExecutedArgs = append([]string(nil), s.Evidence.ExecutedArgs...)
+		}
+		if s.Evidence.HistoricalVerifications != nil {
+			stepCopy.Evidence.HistoricalVerifications = make([]VerificationAuditRecord, len(s.Evidence.HistoricalVerifications))
+			for hvIdx, hv := range s.Evidence.HistoricalVerifications {
+				hvCopy := hv
+				if hv.VerificationCmd != nil {
+					hvCopy.VerificationCmd = append([]string(nil), hv.VerificationCmd...)
+				}
+				if hv.ExecutedArgs != nil {
+					hvCopy.ExecutedArgs = append([]string(nil), hv.ExecutedArgs...)
+				}
+				if hv.FileHashes != nil {
+					hvCopy.FileHashes = make(map[string]string, len(hv.FileHashes))
+					for k, v := range hv.FileHashes {
+						hvCopy.FileHashes[k] = v
+					}
+				}
+				stepCopy.Evidence.HistoricalVerifications[hvIdx] = hvCopy
+			}
+		}
+		if s.Checkpoint != nil {
+			ckptCopy := *s.Checkpoint
+			if s.Checkpoint.IgnoredBlobs != nil {
+				ckptCopy.IgnoredBlobs = make(map[string]PreservedBlob, len(s.Checkpoint.IgnoredBlobs))
+				for k, v := range s.Checkpoint.IgnoredBlobs {
+					ckptCopy.IgnoredBlobs[k] = v
+				}
+			}
+			if s.Checkpoint.FileHashes != nil {
+				ckptCopy.FileHashes = make(map[string]string, len(s.Checkpoint.FileHashes))
+				for k, v := range s.Checkpoint.FileHashes {
+					ckptCopy.FileHashes[k] = v
+				}
+			}
+			if s.Checkpoint.UntrackedFiles != nil {
+				ckptCopy.UntrackedFiles = append([]string(nil), s.Checkpoint.UntrackedFiles...)
+			}
+			stepCopy.Checkpoint = &ckptCopy
+		}
+		if s.Progress != nil {
+			progCopy := *s.Progress
+			if s.Progress.RearmAudits != nil {
+				progCopy.RearmAudits = append([]StallRearmAuditRecord(nil), s.Progress.RearmAudits...)
+			}
+			if s.Progress.RecentAssessmentIDs != nil {
+				progCopy.RecentAssessmentIDs = append([]string(nil), s.Progress.RecentAssessmentIDs...)
+			}
+			if s.Progress.History != nil {
+				progCopy.History = s.Progress.History.Clone()
+			}
+			stepCopy.Progress = &progCopy
+		}
+		out[i] = stepCopy
+	}
+	return out
+}
+
 // Clone creates a deep copy of PersistentTask to isolate memory changes.
 func (t *PersistentTask) Clone() *PersistentTask {
 	if t == nil {
@@ -609,86 +702,7 @@ func (t *PersistentTask) Clone() *PersistentTask {
 	}
 
 	if t.Steps != nil {
-		cp.Steps = make([]PlanStep, len(t.Steps))
-		for i, s := range t.Steps {
-			stepCopy := s
-			if s.Dependencies != nil {
-				stepCopy.Dependencies = append([]string(nil), s.Dependencies...)
-			}
-			if s.TargetFiles != nil {
-				stepCopy.TargetFiles = append([]string(nil), s.TargetFiles...)
-			}
-			if s.ModifiedFiles != nil {
-				stepCopy.ModifiedFiles = append([]string(nil), s.ModifiedFiles...)
-			}
-			if s.Evidence.FileHashes != nil {
-				stepCopy.Evidence.FileHashes = make(map[string]string, len(s.Evidence.FileHashes))
-				for k, v := range s.Evidence.FileHashes {
-					stepCopy.Evidence.FileHashes[k] = v
-				}
-			}
-			if s.Evidence.Discoveries != nil {
-				stepCopy.Evidence.Discoveries = append([]string(nil), s.Evidence.Discoveries...)
-			}
-			if s.Evidence.VerificationCmd != nil {
-				stepCopy.Evidence.VerificationCmd = append([]string(nil), s.Evidence.VerificationCmd...)
-			}
-			if s.Evidence.ExecutedArgs != nil {
-				stepCopy.Evidence.ExecutedArgs = append([]string(nil), s.Evidence.ExecutedArgs...)
-			}
-			if s.Evidence.HistoricalVerifications != nil {
-				stepCopy.Evidence.HistoricalVerifications = make([]VerificationAuditRecord, len(s.Evidence.HistoricalVerifications))
-				for hvIdx, hv := range s.Evidence.HistoricalVerifications {
-					hvCopy := hv
-					if hv.VerificationCmd != nil {
-						hvCopy.VerificationCmd = append([]string(nil), hv.VerificationCmd...)
-					}
-					if hv.ExecutedArgs != nil {
-						hvCopy.ExecutedArgs = append([]string(nil), hv.ExecutedArgs...)
-					}
-					if hv.FileHashes != nil {
-						hvCopy.FileHashes = make(map[string]string, len(hv.FileHashes))
-						for k, v := range hv.FileHashes {
-							hvCopy.FileHashes[k] = v
-						}
-					}
-					stepCopy.Evidence.HistoricalVerifications[hvIdx] = hvCopy
-				}
-			}
-			if s.Checkpoint != nil {
-				ckptCopy := *s.Checkpoint
-				if s.Checkpoint.IgnoredBlobs != nil {
-					ckptCopy.IgnoredBlobs = make(map[string]PreservedBlob, len(s.Checkpoint.IgnoredBlobs))
-					for k, v := range s.Checkpoint.IgnoredBlobs {
-						ckptCopy.IgnoredBlobs[k] = v
-					}
-				}
-				if s.Checkpoint.FileHashes != nil {
-					ckptCopy.FileHashes = make(map[string]string, len(s.Checkpoint.FileHashes))
-					for k, v := range s.Checkpoint.FileHashes {
-						ckptCopy.FileHashes[k] = v
-					}
-				}
-				if s.Checkpoint.UntrackedFiles != nil {
-					ckptCopy.UntrackedFiles = append([]string(nil), s.Checkpoint.UntrackedFiles...)
-				}
-				stepCopy.Checkpoint = &ckptCopy
-			}
-			if s.Progress != nil {
-				progCopy := *s.Progress
-				if s.Progress.RearmAudits != nil {
-					progCopy.RearmAudits = append([]StallRearmAuditRecord(nil), s.Progress.RearmAudits...)
-				}
-				if s.Progress.RecentAssessmentIDs != nil {
-					progCopy.RecentAssessmentIDs = append([]string(nil), s.Progress.RecentAssessmentIDs...)
-				}
-				if s.Progress.History != nil {
-					progCopy.History = s.Progress.History.Clone()
-				}
-				stepCopy.Progress = &progCopy
-			}
-			cp.Steps[i] = stepCopy
-		}
+		cp.Steps = clonePlanSteps(t.Steps)
 	}
 
 	if t.Runs != nil {
@@ -709,6 +723,49 @@ func (t *PersistentTask) Clone() *PersistentTask {
 			}
 			cp.Steering[i] = stCopy
 		}
+	}
+
+	if t.PlanHistory != nil {
+		cp.PlanHistory = make([]PlanRevision, len(t.PlanHistory))
+		for i, rev := range t.PlanHistory {
+			revCopy := rev
+			if rev.Steps != nil {
+				revCopy.Steps = clonePlanSteps(rev.Steps)
+			}
+			cp.PlanHistory[i] = revCopy
+		}
+	}
+
+	if t.RepairHistory != nil {
+		cp.RepairHistory = make([]RepairDecision, len(t.RepairHistory))
+		for i, rd := range t.RepairHistory {
+			rdCopy := rd
+			if rd.Diagnosis.AffectedTargets != nil {
+				rdCopy.Diagnosis.AffectedTargets = append([]string(nil), rd.Diagnosis.AffectedTargets...)
+			}
+			if rd.Diagnosis.DownstreamSteps != nil {
+				rdCopy.Diagnosis.DownstreamSteps = append([]string(nil), rd.Diagnosis.DownstreamSteps...)
+			}
+			if rd.InsertedStepIDs != nil {
+				rdCopy.InsertedStepIDs = append([]string(nil), rd.InsertedStepIDs...)
+			}
+			if rd.ReplacedStepIDs != nil {
+				rdCopy.ReplacedStepIDs = append([]string(nil), rd.ReplacedStepIDs...)
+			}
+			if rd.TaintedStepIDs != nil {
+				rdCopy.TaintedStepIDs = append([]string(nil), rd.TaintedStepIDs...)
+			}
+			cp.RepairHistory[i] = rdCopy
+		}
+	}
+
+	if t.ActiveReservation != nil {
+		resCopy := *t.ActiveReservation
+		cp.ActiveReservation = &resCopy
+	}
+
+	if t.UnknownTokenAudits != nil {
+		cp.UnknownTokenAudits = append([]UnknownTokenAuditRecord(nil), t.UnknownTokenAudits...)
 	}
 
 	return &cp
