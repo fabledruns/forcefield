@@ -35,7 +35,10 @@ type Session struct {
 	// Agent is the active specialised agent for this session (e.g. "coding").
 	// Empty means old sessions that predate agents; callers should treat
 	// "" as "general" for backwards compatibility.
-	Agent    string    `json:"agent,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	// TaskID links this conversation session to a persistent task (Babbage).
+	// Empty means standalone sessions not bound to a persistent task.
+	TaskID   string    `json:"task_id,omitempty"`
 	Messages []Message `json:"messages"`
 	// Compacted counts messages dropped by size-bound compaction across the
 	// session lifetime. It makes the retention policy observable instead of
