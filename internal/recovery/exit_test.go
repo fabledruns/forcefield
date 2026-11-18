@@ -115,7 +115,7 @@ func TestRetryableForSupervisor(t *testing.T) {
 	if !RetryableForSupervisor(ExitRetryable) {
 		t.Error("ExitRetryable must permit supervised restart")
 	}
-	for _, code := range []int{ExitOK, ExitTerminal, ExitNeedsHuman, ExitUnverified, 1, 99} {
+	for _, code := range []int{ExitOK, ExitTerminal, ExitNeedsHuman, ExitUnverified, ExitYieldedBudget, ExitPaused, 1, 99} {
 		if RetryableForSupervisor(code) {
 			t.Errorf("code %d must not permit supervised restart", code)
 		}

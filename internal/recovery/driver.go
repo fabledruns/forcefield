@@ -8,6 +8,7 @@ import (
 	"forcefield/internal/providers"
 	"forcefield/internal/runtime"
 	"forcefield/internal/session"
+	"forcefield/internal/task"
 )
 
 // Heal recovers a session that may have been left mid-turn by a crash
@@ -381,6 +382,9 @@ func (d *Driver) ExitCode(ctxErr error) int {
 	if typ, err, ok := d.Outcome(); ok {
 		status, _ := d.FinalStatus()
 		return Classify(typ, err, d.stats, status)
+	}
+	if task.IsPauseRequested(nil, ctxErr) {
+		return ExitPaused
 	}
 	if errors.Is(ctxErr, context.Canceled) || errors.Is(ctxErr, context.DeadlineExceeded) {
 		return ExitNeedsHuman

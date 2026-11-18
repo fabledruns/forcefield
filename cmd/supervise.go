@@ -7,13 +7,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"forcefield/internal/process"
 	"forcefield/internal/recovery"
 	"forcefield/internal/session"
+	"forcefield/internal/signals"
 
 	"github.com/spf13/cobra"
 )
@@ -75,8 +74,10 @@ its own per-run turn/call limits — so an episode can spend up to
 		}
 		// Like ff run, Ctrl+C cancels through the context chain: the
 		// running child is stopped and the wait loop is abandoned.
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
+		sigCoord := signals.NewCoordinator(context.Background())
+		defer func() { _ = sigCoord.Close() }()
+		sigCoord.RegisterEmergencyHook(process.KillAll)
+		ctx := sigCoord.Context()
 
 		budget := recovery.Budget{
 			MaxRestarts: superviseMaxRestarts,
@@ -260,7 +261,7 @@ func persistSuperviseEvent(sessionID string, startUsed int, e recovery.Supervise
 			return saveGateError(sess, sessionID)
 		}
 		return nil
-	case e.Final && (e.Code == recovery.ExitOK || e.Code == recovery.ExitTerminal || e.Code == recovery.ExitNeedsHuman || e.Code == recovery.ExitUnverified):
+	case e.Final && (e.Code == recovery.ExitOK || e.Code == recovery.ExitTerminal || e.Code == recovery.ExitNeedsHuman || e.Code == recovery.ExitUnverified || e.Code == recovery.ExitPaused):
 		if sess, err := session.Load(sessionID); err == nil {
 			recovery.ClearSupervisor(sess)
 			return saveGateError(sess, sessionID)
@@ -288,6 +289,9 @@ func mirrorSuperviseEvent(sess *session.Session, sessionID string, restarts int,
 func reportSuperviseEvent(sessionID string, budget recovery.Budget, e recovery.SuperviseEvent) {
 	prefix := fmt.Sprintf("ff supervise %s", sessionID)
 	switch {
+	case e.Retry && e.Code == recovery.ExitYieldedBudget:
+		fmt.Fprintf(os.Stderr, "%s: attempt %d yielded budget; continuing immediately\n",
+			prefix, e.Attempt)
 	case e.Retry:
 		fmt.Fprintf(os.Stderr, "%s: attempt %d exited 3 (retryable); restarting in %s (restart %d of %d)\n",
 			prefix, e.Attempt, e.Wait.Round(time.Second), e.Attempt, budget.MaxRestarts)
@@ -298,7 +302,8 @@ func reportSuperviseEvent(sessionID string, budget recovery.Budget, e recovery.S
 			prefix, e.Attempt, budget.MaxRestarts)
 	case e.Code != recovery.ExitOK && e.Code != recovery.ExitTerminal &&
 		e.Code != recovery.ExitRetryable && e.Code != recovery.ExitNeedsHuman &&
-		e.Code != recovery.ExitUnverified:
+		e.Code != recovery.ExitUnverified && e.Code != recovery.ExitYieldedBudget &&
+		e.Code != recovery.ExitPaused:
 		fmt.Fprintf(os.Stderr, "%s: attempt %d exited %d (unexpected; not retrying)\n",
 			prefix, e.Attempt, e.Code)
 	default:

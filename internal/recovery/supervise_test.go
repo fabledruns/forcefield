@@ -177,8 +177,8 @@ func TestSuperviseSpawnFailureFailsClosed(t *testing.T) {
 func TestSuperviseUnknownCodeFailsClosed(t *testing.T) {
 	// Exit 1 from the child means child-side setup failure (bad flags,
 	// unreadable session): unprovable, never recovery.
-	for _, code := range []int{1, 7, 127, -0} {
-		if code == 0 || code == 2 || code == 3 || code == 4 {
+	for _, code := range []int{1, 8, 127, 255} {
+		if code == ExitOK || code == ExitTerminal || code == ExitRetryable || code == ExitNeedsHuman || code == ExitUnverified || code == ExitYieldedBudget || code == ExitPaused {
 			continue
 		}
 		child, calls := scriptChild(code, ExitOK)
@@ -254,5 +254,42 @@ func TestSuperviseLongFlappingRun(t *testing.T) {
 		if waits[i] > budget.MaxBackoff {
 			t.Errorf("wait %d = %v exceeds cap %v", i, waits[i], budget.MaxBackoff)
 		}
+	}
+}
+
+func TestSuperviseExitPausedStopsImmediately(t *testing.T) {
+	child, calls := scriptChild(ExitPaused)
+	var waits []time.Duration
+	got := Supervise(context.Background(), Budget{MaxRestarts: 5}, child, recordSleep(&waits), nil)
+	if got != ExitPaused {
+		t.Errorf("Supervise = %d, want %d (ExitPaused)", got, ExitPaused)
+	}
+	if *calls != 1 || len(waits) != 0 {
+		t.Errorf("calls = %d, waits = %v; ExitPaused must stop after one attempt without sleeping", *calls, waits)
+	}
+}
+
+func TestSuperviseExitYieldedBudgetContinuesWithoutBackoff(t *testing.T) {
+	// Child yields twice with ExitYieldedBudget, then finishes with ExitOK.
+	child, calls := scriptChild(ExitYieldedBudget, ExitYieldedBudget, ExitOK)
+	var waits []time.Duration
+	var budgetRestartsConsumed int
+	budget := Budget{MaxRestarts: 1, BaseBackoff: time.Millisecond, MaxBackoff: time.Second} // MaxRestarts is 1
+	got := Supervise(context.Background(), budget, child, recordSleep(&waits), func(e SuperviseEvent) {
+		if e.Wait > 0 {
+			budgetRestartsConsumed++
+		}
+	})
+	if got != ExitOK {
+		t.Errorf("Supervise = %d, want %d (ExitOK)", got, ExitOK)
+	}
+	if *calls != 3 {
+		t.Errorf("calls = %d, want 3 attempts", *calls)
+	}
+	if len(waits) != 0 {
+		t.Errorf("waits = %v, want 0 sleep calls (immediate continuation)", waits)
+	}
+	if budgetRestartsConsumed != 0 {
+		t.Errorf("budgetRestartsConsumed = %d, want 0 (budget yield must not consume retry budget)", budgetRestartsConsumed)
 	}
 }
