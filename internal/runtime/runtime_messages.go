@@ -1,6 +1,10 @@
 package runtime
 
 import (
+	"fmt"
+	"regexp"
+	"strings"
+
 	"forcefield/internal/agent"
 	"forcefield/internal/providers"
 	"forcefield/internal/session"
@@ -147,6 +151,61 @@ func refreshSystemPrompt(messages []providers.Message, base string, ok bool, sta
 // share one implementation (see session.TruncateModelToolResult).
 func truncateToolResult(content string) string {
 	return session.TruncateModelToolResult(content)
+}
+
+// steeringMarkerRe matches attribution markers in message content.
+var steeringMarkerRe = regexp.MustCompile(`(?i)<!--\s*forcefield:steering:id=([^\s>]+)\s*-->`)
+
+// extractSteeringIDs parses all unique steering directive IDs present in the given messages.
+func extractSteeringIDs(messages []providers.Message) map[string]struct{} {
+	ids := make(map[string]struct{})
+	for _, m := range messages {
+		matches := steeringMarkerRe.FindAllStringSubmatch(m.Content, -1)
+		for _, match := range matches {
+			if len(match) > 1 {
+				id := strings.TrimSpace(match[1])
+				if id != "" {
+					ids[id] = struct{}{}
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// ExtractSteeringIDs is the exported version of extractSteeringIDs for test packages and tools.
+func ExtractSteeringIDs(messages []providers.Message) map[string]struct{} {
+	return extractSteeringIDs(messages)
+}
+
+// formatSteeringDirectives generates the attributed markdown section for operator steering.
+func formatSteeringDirectives(directives []task.SteeringRecord) string {
+	if len(directives) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n## Operator Steering Directives\n")
+	for _, d := range directives {
+		sb.WriteString(fmt.Sprintf("\n<!-- forcefield:steering:id=%s -->\n%s\n", d.ID, d.Directive))
+	}
+	return sb.String()
+}
+
+// injectSteeringDirectives incorporates steering directives into the model context,
+// appending to the system message if present or appending a user message as fallback.
+func injectSteeringDirectives(messages []providers.Message, directives []task.SteeringRecord) []providers.Message {
+	if len(directives) == 0 {
+		return messages
+	}
+	formatted := formatSteeringDirectives(directives)
+	if len(messages) > 0 && messages[0].Role == providers.SystemRole {
+		messages[0].Content += formatted
+		return messages
+	}
+	return append(messages, providers.Message{
+		Role:    providers.UserRole,
+		Content: strings.TrimSpace(formatted),
+	})
 }
 
 // goalFrom returns the first user message for task-state display.
