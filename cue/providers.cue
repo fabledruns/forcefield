@@ -274,6 +274,17 @@ providers: {
 		models: [{name: "Llama 3.3 70B Turbo", id: "meta-llama/Llama-3.3-70B-Instruct-Turbo"}]
 	}
 
+	nebius: #ProviderInfo & {
+		name:        "Nebius Token Factory"
+		id:          "nebius"
+		type:        "openai-compatible"
+		description: "Hosted models served by Nebius Token Factory."
+		endpoint:    "https://api.tokenfactory.nebius.com/v1"
+		auth_env_var: "NEBIUS_API_KEY"
+		scope:       "cloud"
+		requires_api_key: true
+	}
+
 	opencodezen: #ProviderInfo & {
 		name:        "OpenCode Zen"
 		id:          "opencode-zen"

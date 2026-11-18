@@ -342,6 +342,7 @@ Forcefield abstracts provider wire protocols behind a unified streaming interfac
 | Groq | Cloud | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
 | Mistral AI | Cloud | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | `mistral-large-latest`, `mistral-small-latest` |
 | Together AI | Cloud | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
+| Nebius Token Factory | Cloud | `https://api.tokenfactory.nebius.com/v1` | `NEBIUS_API_KEY` | Dynamic model discovery |
 | OpenRouter | Cloud | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `openrouter/auto` |
 | OpenCode | Cloud | `https://opencode.ai/zen/v1` | `OPENCODE_API_KEY` | Zen and Go subscription models |
 
