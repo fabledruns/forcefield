@@ -249,6 +249,10 @@ The `/sessions` command loads saved sessions and opens a picker modal.
 
 ## Concurrency and teardown
 
+- **Dual Ctrl+C Interruption**:
+  - While a model stream or tool execution is active, the first `Ctrl+C` initiates a graceful pause via `task.ErrPauseRequested`. The active stream cancels cleanly, child processes are cooperatively reaped, session state is persisted, and the transcript records `Interrupted (paused)`.
+  - A second `Ctrl+C` received after the 200ms debounce interval triggers emergency escalation: all active child processes registered with `process.DefaultSupervisor()` are immediately killed (`KillAll()`), and the TUI exits directly with terminal exit code `2`.
+  - When idle, `Ctrl+C` clears non-empty input text; if the input is already empty, it cleanly terminates the TUI.
 - Permission asks run on the scheduler goroutine and block only that
   tool call; the UI goroutine keeps rendering. At most one prompt is
   pending, and it renders inline (transcript line + footer UI) rather

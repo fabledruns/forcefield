@@ -104,8 +104,18 @@ Exit codes reflect verification, not completion:
 | Code | Meaning |
 |---|---|
 | 0 | verified completion (a plain answer that used no tools counts as verified) |
+| 1 | errors: provider failure, session persistence failure |
+| 2 | terminal failure / emergency abort (second interrupt or unrecoverable error) |
+| 3 | retryable error |
+| 4 | needs human intervention |
 | 5 | unverified: the model finished without verification, the run was blocked (runtime-enforced stop), or a verified answer whose event log was unusable |
-| 1 | errors: provider failure, session persistence failure, or cancellation (SIGINT/SIGTERM) |
+| 7 | paused: graceful pause on interrupt (SIGINT/CTRL_C); task remains resumable via `ff task resume` |
+
+### Signal Handling & Interruption (Dual-SIGINT)
+
+`ff run`, `ff task run`, and `ff task resume` integrate the cross-platform signal coordinator:
+- **First Ctrl+C**: Triggers a cooperative graceful pause within a 5-second window. The active tool or model turn finishes cleanly, execution state is flushed, Tier 2 `.run.lock` is released, and the command exits with code `7` (`ExitPaused`).
+- **Second Ctrl+C** (or 5s timeout expiry): Triggers immediate emergency escalation. All spawned child processes are killed forcefully via `process.DefaultSupervisor().KillAll()`, lock descriptors are closed, and the process exits with code `2` (`ExitTerminal`).
 
 Telemetry can never upgrade an outcome. When the event log cannot be opened, written, or
 flushed, `ff run` says so on stderr and a verified completion is demoted to unverified
