@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"forcefield/internal/agent"
@@ -40,6 +41,7 @@ type runSnapshot struct {
 	modelName    string
 	activeAgent  string
 	cfg          *config.Config
+	workspaceRoot string
 	// mode selects the tool and prompt policy for this run (see
 	// planmode.go). It is fixed at StreamChat entry, like the rest of
 	// the snapshot, so a run can never change policy mid-turn.
@@ -69,6 +71,7 @@ func (r *Runtime) snapshotRunState() runSnapshot {
 	}
 	snap.baseLimits = snap.limits
 	snap.cfg = r.cfg
+	snap.workspaceRoot = r.workspaceRoot
 	snap.activeAgent = r.activeAgent
 	snap.authRequired = r.authRequired
 	snap.authEnvVar = r.authEnvVar
@@ -335,14 +338,80 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 	ctx = task.WithState(ctx, state)
 	cleanup := tools.NewRunControl(ctx)
 	ctx = tools.WithRunControl(ctx, cleanup)
+
+	runID := uuid.NewString()
+	binding, hasBinding := TaskBindingFrom(ctx)
+	var taskStore *task.Store
+	if hasBinding {
+		taskStore = binding.ResolveStore()
+	}
+
+	var (
+		lease      *task.ExecutionLease
+		ownsLease  bool
+		settleOnce sync.Once
+		runSettled bool
+	)
+
+	settleRun := func(outcome task.RunOutcome, exitCode int, summary string) {
+		settleOnce.Do(func() {
+			if lease == nil || !lease.IsValid() {
+				return
+			}
+			runSettled = true
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = taskStore.FinishRun(settleCtx, lease, outcome, exitCode, summary)
+		})
+	}
+
+	if hasBinding && binding.TaskID != "" {
+		if binding.Lease != nil && binding.Lease.IsValid() {
+			lease = binding.Lease
+			ownsLease = false
+			runID = lease.RunID()
+		} else {
+			var startErr error
+			lease, _, startErr = taskStore.StartRunWithSession(ctx, binding.TaskID, runID, binding.SessionID, binding.StepID, task.LockOptions{Timeout: 5 * time.Second})
+			if startErr != nil {
+				emit(Event{Type: EventError, Err: fmt.Errorf("starting task run %s: %w", binding.TaskID, startErr), TaskState: snapshotPtr(state)})
+				return
+			}
+			ownsLease = true
+		}
+	}
+
+	defer func() {
+		if !runSettled && lease != nil && lease.IsValid() {
+			if ctx.Err() != nil {
+				if task.IsPauseRequested(ctx, nil) {
+					settleRun(task.RunInterrupted, task.ExitPaused, "task paused by operator")
+				} else {
+					settleRun(task.RunInterrupted, task.ExitNeedsHuman, "run interrupted by cancellation")
+				}
+			} else {
+				settleRun(task.RunFailed, task.ExitTerminal, "run exited without explicit completion")
+			}
+		}
+		if ownsLease && lease != nil {
+			_ = lease.Release()
+		}
+	}()
+
 	cancelled := func(err error) {
+		if task.IsPauseRequested(ctx, err) {
+			settleRun(task.RunInterrupted, task.ExitPaused, "task paused by operator")
+		} else {
+			settleRun(task.RunInterrupted, task.ExitNeedsHuman, err.Error())
+		}
 		cleanup.Wait()
-		r.emitCancelled(emit, state, err)
+		r.emitCancelled(emit, state, cancellationCause(ctx, err))
 	}
 	// Orchestration panics surface as run errors with bounded cleanup
 	// (see docs/Runtime.md).
 	defer func() {
 		if p := recover(); p != nil {
+			settleRun(task.RunFailed, task.ExitTerminal, fmt.Sprintf("agent run panicked: %v", p))
 			waitDone := make(chan struct{})
 			go func() { cleanup.Wait(); close(waitDone) }()
 			select {
@@ -367,6 +436,7 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 	// can never duplicate a side-effecting tool call.
 	executed := make(map[string]executedCall)
 	loops := newLoopDetector()
+	var runInjectedSteering []task.SteeringRecord
 
 	// The agent and plan overlay are fixed for the run: build the base
 	// prompt (contract + catalog + memory, several KB) once instead of
@@ -385,7 +455,115 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			return
 		}
 
+		var pinnedStepID string
+		var pinnedStepIntent task.StepIntent
+		if hasBinding && binding.TaskID != "" {
+			pinnedStepID = binding.StepID
+			if t, err := taskStore.Load(binding.TaskID); err == nil {
+				if pinnedStepID == "" {
+					pinnedStepID = t.ActiveStepID
+				}
+				if step := t.FindStep(pinnedStepID); step != nil {
+					pinnedStepIntent = step.Intent
+					if step.Progress != nil {
+						stallsSince, watermarkErr := step.Progress.StallsSinceLastGrant()
+						if watermarkErr != nil {
+							settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, watermarkErr.Error())
+							state.SetStatus(task.StatusBlocked)
+							r.emitBlocked(emit, state, watermarkErr.Error())
+							return
+						}
+						maxMacroStalls := t.Budget.EffectiveMaxMacroStalls()
+						if stallsSince >= maxMacroStalls {
+							reason := fmt.Sprintf("step %s macro-stall ceiling reached: %d stalls >= max %d", pinnedStepID, stallsSince, maxMacroStalls)
+							if step.Progress.LastReason != "" {
+								reason = fmt.Sprintf("step %s macro-stall ceiling reached: %d stalls >= max %d: %s", pinnedStepID, stallsSince, maxMacroStalls, step.Progress.LastReason)
+							}
+							settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, reason)
+							state.SetStatus(task.StatusBlocked)
+							r.emitBlocked(emit, state, reason)
+							return
+						}
+					}
+				}
+			}
+		}
+
 		refreshSystemPrompt(messages, promptBase, hasPromptBase, state)
+		if len(runInjectedSteering) > 0 {
+			messages = injectSteeringDirectives(messages, runInjectedSteering)
+		}
+
+		var (
+			currentTurnIndex int
+			reservedTurn     bool
+		)
+		if hasBinding && binding.TaskID != "" && lease != nil {
+			res, resErr := taskStore.ReserveNextTurnIteration(ctx, lease)
+			if resErr != nil {
+				if errors.Is(resErr, task.ErrIterationBudgetExhausted) ||
+					errors.Is(resErr, task.ErrRunTurnBudgetExhausted) ||
+					errors.Is(resErr, task.ErrTokenBudgetExhausted) {
+					settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, resErr.Error())
+					state.SetStatus(task.StatusBlocked)
+					r.emitBlocked(emit, state, resErr.Error())
+					return
+				}
+				if errors.Is(resErr, task.ErrUnknownTokenUsageUnderBudget) {
+					settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, resErr.Error())
+					state.SetStatus(task.StatusBlocked)
+					r.emitBlocked(emit, state, resErr.Error())
+					return
+				}
+				emit(Event{Type: EventError, Err: fmt.Errorf("reserving turn: %w", resErr), TaskState: snapshotPtr(state)})
+				return
+			}
+			if res.Status != task.ReservationCreated {
+				return
+			}
+			currentTurnIndex = res.TurnIndex
+			reservedTurn = true
+		}
+
+		var turnInjectedIDs []string
+		if hasBinding && binding.TaskID != "" && taskStore != nil {
+			claimedSteering, claimErr := taskStore.ClaimPendingSteering(ctx, binding.TaskID, runID)
+			if claimErr != nil {
+				if ctx.Err() != nil {
+					cancelled(ctx.Err())
+					return
+				}
+				settleRun(task.RunFailed, task.ExitTerminal, claimErr.Error())
+				emit(Event{Type: EventError, Err: fmt.Errorf("claiming pending steering for task %s: %w", binding.TaskID, claimErr), TaskState: snapshotPtr(state)})
+				return
+			}
+			alreadyInjected := make(map[string]struct{}, len(runInjectedSteering))
+			for _, rec := range runInjectedSteering {
+				alreadyInjected[rec.ID] = struct{}{}
+			}
+			var newlyClaimed []task.SteeringRecord
+			for _, rec := range claimedSteering {
+				if _, exists := alreadyInjected[rec.ID]; exists {
+					continue
+				}
+				newlyClaimed = append(newlyClaimed, rec)
+				turnInjectedIDs = append(turnInjectedIDs, rec.ID)
+			}
+			if len(newlyClaimed) > 0 {
+				runInjectedSteering = append(runInjectedSteering, newlyClaimed...)
+				messages = injectSteeringDirectives(messages, newlyClaimed)
+				injectedTime := time.Now().UTC()
+				if injErr := taskStore.RecordSteeringInjected(ctx, binding.TaskID, turnInjectedIDs, injectedTime); injErr != nil {
+					if ctx.Err() != nil {
+						cancelled(ctx.Err())
+						return
+					}
+					settleRun(task.RunFailed, task.ExitTerminal, injErr.Error())
+					emit(Event{Type: EventError, Err: fmt.Errorf("recording steering injection for task %s: %w", binding.TaskID, injErr), TaskState: snapshotPtr(state)})
+					return
+				}
+			}
+		}
 
 		// Window the provider view every turn so conversation/tool
 		// history can never grow past the model's context budget. The
@@ -394,15 +572,37 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		windowed := windowForProvider(messages, snap)
 		turnStart := time.Now()
 		tr.TurnStart(int64(iteration), len(windowed), estimateMessagesTokens(windowed))
-		response, err := r.runModelTurn(ctx, windowed, emit, snap)
+		response, hasAmbiguous, err := r.runModelTurn(ctx, windowed, emit, snap)
+		turnDuration := time.Since(turnStart)
+		if reservedTurn && lease != nil {
+			if err != nil {
+				_, _ = taskStore.ReconcileTurnUsage(ctx, lease, currentTurnIndex, 0, 0, turnDuration, true)
+			} else {
+				promptTok := int64(response.Usage.PromptTokens)
+				compTok := int64(response.Usage.CompletionTokens)
+				_, _ = taskStore.ReconcileTurnUsage(ctx, lease, currentTurnIndex, promptTok, compTok, turnDuration, hasAmbiguous)
+			}
+		}
 		if err != nil {
 			tr.TurnError(int64(iteration), err, time.Since(turnStart))
 			if cancellationErr(ctx, err) {
 				cancelled(cancellationCause(ctx, err))
 				return
 			}
+			settleRun(task.RunFailed, task.ExitTerminal, err.Error())
 			emit(Event{Type: EventError, Err: err, TaskState: snapshotPtr(state)})
 			return
+		}
+		if len(turnInjectedIDs) > 0 && hasBinding && binding.TaskID != "" && taskStore != nil {
+			if ackErr := taskStore.AcknowledgeSteering(ctx, binding.TaskID, turnInjectedIDs); ackErr != nil {
+				if ctx.Err() != nil {
+					cancelled(ctx.Err())
+					return
+				}
+				settleRun(task.RunFailed, task.ExitTerminal, fmt.Sprintf("acknowledging steering directives: %v", ackErr))
+				emit(Event{Type: EventError, Err: fmt.Errorf("acknowledging steering directives for task %s: %w", binding.TaskID, ackErr), TaskState: snapshotPtr(state)})
+				return
+			}
 		}
 		tr.TurnEnd(int64(iteration), string(response.StopReason),
 			response.Usage.PromptTokens, response.Usage.CompletionTokens,
@@ -414,10 +614,46 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		// completed. Block without executing so partial output is never
 		// confused with successful completion.
 		if response.StopReason == providers.FinishLength {
+			settleRun(task.RunFailed, task.ExitTerminal, "model output truncated due to length limit")
 			r.emitBlocked(emit, state, "model output truncated due to length limit (finish_reason=length) - response incomplete; retry with narrower tool output, fewer turns in context, or a model with a larger context window")
 			return
 		}
 		if len(response.ToolCalls) == 0 {
+			if hasBinding && binding.TaskID != "" {
+				isStepComplete := false
+				if t, err := taskStore.Load(binding.TaskID); err == nil {
+					if step := t.FindStep(pinnedStepID); step != nil {
+						if step.Status == task.StepComplete {
+							isStepComplete = true
+						}
+					}
+				}
+				if !isStepComplete {
+					// Incomplete task step: bounded run completed conversing without
+					// verifying step completion. Emit StatusPartial so CLI exits with
+					// ExitUnverified (5).
+					settleRun(task.RunYieldedBudget, task.ExitUnverified, "step verification incomplete")
+					state.SetStatus(task.StatusPartial)
+					emit(Event{
+						Type:      EventDone,
+						Response:  &response,
+						Status:    task.StatusPartial,
+						TaskState: snapshotPtr(state),
+					})
+					return
+				}
+				settleRun(task.RunCompleted, task.ExitOK, "step verification complete")
+				status := task.StatusVerified
+				state.SetStatus(status)
+				emit(Event{
+					Type:      EventDone,
+					Response:  &response,
+					Status:    status,
+					TaskState: snapshotPtr(state),
+				})
+				return
+			}
+
 			status := state.FinalStatus()
 			state.SetStatus(status)
 			emit(Event{Type: EventDone, Response: &response, Status: status, TaskState: snapshotPtr(state)})
@@ -481,6 +717,37 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			return
 		}
 
+		var updatedTask *task.PersistentTask
+		if hasBinding && binding.TaskID != "" && pinnedStepID != "" {
+			wsRoot := binding.WorkspaceDir
+			if wsRoot == "" {
+				wsRoot = snap.workspaceRoot
+			}
+			evidence := ExtractTurnEvidence(wsRoot, response.ToolCalls, results)
+			assessmentID := fmt.Sprintf("%s:%s:turn:%d", runID, pinnedStepID, iteration)
+			var evalErr error
+			_, updatedTask, _, evalErr = taskStore.EvaluateAndRecordAssessment(
+				ctx,
+				binding.TaskID,
+				pinnedStepID,
+				assessmentID,
+				pinnedStepIntent,
+				evidence,
+				time.Now(),
+				wsRoot,
+			)
+			if evalErr != nil {
+				if ctx.Err() != nil {
+					cancelled(ctx.Err())
+					return
+				}
+				if errors.Is(evalErr, task.ErrIntentMismatch) || errors.Is(evalErr, task.ErrStepNotFound) {
+					emit(Event{Type: EventError, Err: evalErr, TaskState: snapshotPtr(state)})
+					return
+				}
+			}
+		}
+
 		for i, tc := range response.ToolCalls {
 			result := results[i]
 			state.RecordToolOutcome(tc.Name, result.Success, result.CommandFailure)
@@ -496,6 +763,73 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 				Content:    content,
 				ToolCallID: tc.ID,
 			})
+		}
+
+		// Stage 7: Turn-Boundary Stall & Run Budget Yield
+		if hasBinding && binding.TaskID != "" {
+			if updatedTask == nil {
+				if t, err := taskStore.Load(binding.TaskID); err == nil {
+					updatedTask = t
+				}
+			}
+			if updatedTask != nil {
+				// Macro-stall & streak yield checks on active step
+				if pinnedStepID != "" {
+					if step := updatedTask.FindStep(pinnedStepID); step != nil && step.Progress != nil {
+						// 1. Watermark integrity check
+						stallsSince, watermarkErr := step.Progress.StallsSinceLastGrant()
+						if watermarkErr != nil {
+							settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, watermarkErr.Error())
+							state.SetStatus(task.StatusBlocked)
+							r.emitBlocked(emit, state, watermarkErr.Error())
+							return
+						}
+
+						// 2. Macro-stall ceiling check
+						maxMacroStalls := updatedTask.Budget.EffectiveMaxMacroStalls()
+						if stallsSince >= maxMacroStalls {
+							reason := fmt.Sprintf("step %s macro-stall ceiling reached: %d stalls >= max %d", pinnedStepID, stallsSince, maxMacroStalls)
+							if step.Progress.LastReason != "" {
+								reason = fmt.Sprintf("step %s macro-stall ceiling reached: %d stalls >= max %d: %s", pinnedStepID, stallsSince, maxMacroStalls, step.Progress.LastReason)
+							}
+							settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, reason)
+							state.SetStatus(task.StatusBlocked)
+							r.emitBlocked(emit, state, reason)
+							return
+						}
+
+						// 3. Consecutive stall streak yield check
+						maxStallStreak := updatedTask.Budget.MaxStallStreak
+						if maxStallStreak <= 0 {
+							maxStallStreak = 5
+						}
+						if step.Progress.StallStreak >= maxStallStreak {
+							reason := fmt.Sprintf("step %s stalled: streak %d >= max %d", pinnedStepID, step.Progress.StallStreak, maxStallStreak)
+							if step.Progress.LastReason != "" {
+								reason = fmt.Sprintf("step %s stalled: streak %d >= max %d: %s", pinnedStepID, step.Progress.StallStreak, maxStallStreak, step.Progress.LastReason)
+							}
+							settleRun(task.RunYieldedStalled, task.ExitRetryable, reason)
+							r.emitBlocked(emit, state, reason)
+							return
+						}
+					}
+				}
+
+				// 4. Bounded run turn budget yield check
+				if updatedTask.Budget.MaxTurnsPerRun > 0 {
+					for i := range updatedTask.Runs {
+						if updatedTask.Runs[i].RunID == runID {
+							if updatedTask.Runs[i].TurnsUsed >= updatedTask.Budget.MaxTurnsPerRun {
+								reason := fmt.Sprintf("run %s reached MaxTurnsPerRun limit (%d)", runID, updatedTask.Budget.MaxTurnsPerRun)
+								settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, reason)
+								r.emitBlocked(emit, state, reason)
+								return
+							}
+							break
+						}
+					}
+				}
+			}
 		}
 
 		loopResults := make([]ToolResult, len(loopIndexes))
@@ -647,8 +981,13 @@ func cancellationErr(ctx context.Context, err error) bool {
 }
 
 func cancellationCause(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+	if ctx != nil {
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return cause
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 	}
 	return err
 }

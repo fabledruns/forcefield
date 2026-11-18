@@ -123,39 +123,43 @@ func canRetryTurn(attempt int, emitted bool, err error, ctx context.Context) boo
 // output and never reach tool execution (the scheduler runs only after a
 // turn succeeds), so a retried request cannot duplicate tool calls or
 // persist inconsistent state.
-func (r *Runtime) runModelTurn(ctx context.Context, messages []providers.Message, emit func(Event) bool, snap runSnapshot) (providers.Response, error) {
+func (r *Runtime) runModelTurn(ctx context.Context, messages []providers.Message, emit func(Event) bool, snap runSnapshot) (providers.Response, bool, error) {
 	if err := checkAuthWithSnapshot(snap.cfg, snap.authRequired, snap.authEnvVar, snap.providerName); err != nil {
-		return providers.Response{}, err
+		return providers.Response{}, false, err
 	}
 
 	r.applyReasoningTo(snap.provider, snap.providerName, snap.modelName)
 	if snap.provider == nil {
-		return providers.Response{}, fmt.Errorf("model provider not initialized")
+		return providers.Response{}, false, fmt.Errorf("model provider not initialized")
 	}
 	var defs []tools.Definition
 	if snap.manager != nil && toolCallingAllowed(snap) {
 		defs = snap.manager.Definitions()
 	}
 
+	hasAmbiguous := false
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return providers.Response{}, err
+			return providers.Response{}, hasAmbiguous, err
 		}
 		if !emit(Event{Type: EventThinking}) {
-			return providers.Response{}, context.Canceled
+			return providers.Response{}, hasAmbiguous, context.Canceled
 		}
 		resp, emitted, err := r.streamOneTurn(ctx, messages, emit, snap, defs)
 		if err == nil {
-			return resp, nil
+			return resp, hasAmbiguous, nil
+		}
+		if attempt > 0 || emitted {
+			hasAmbiguous = true
 		}
 		if !canRetryTurn(attempt, emitted, err, ctx) {
-			return providers.Response{}, markTransient(err)
+			return providers.Response{}, hasAmbiguous, markTransient(err)
 		}
 		delay := providers.TurnRetryDelay(attempt, err)
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
-			return providers.Response{}, ctx.Err()
+			return providers.Response{}, hasAmbiguous, ctx.Err()
 		}
 	}
 }
