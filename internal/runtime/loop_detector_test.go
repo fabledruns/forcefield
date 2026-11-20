@@ -128,3 +128,101 @@ func TestLoopDetector_GuardsEmptyInput(t *testing.T) {
 		t.Error("nil detector must not trip")
 	}
 }
+
+func TestLoopDetector_RunningJobPoll_AllowsNineTripsOnTenth(t *testing.T) {
+	d := newLoopDetector()
+	pollCall := loopCall("poll-1", "shell_job", map[string]any{"action": "poll", "job_id": "job-1"})
+	pollResult := loopResult("shell_job", "job-1 [running](no output yet)", true)
+
+	for i := 1; i <= 9; i++ {
+		if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{pollResult}) {
+			t.Fatalf("poll %d of running job must not trip loop detector", i)
+		}
+	}
+
+	if !d.Observe([]providers.ToolCall{pollCall}, []ToolResult{pollResult}) {
+		t.Fatal("10th consecutive identical poll of running job must trip loop detector")
+	}
+}
+
+func TestLoopDetector_RunningJobPoll_OutputChangeResetsCounts(t *testing.T) {
+	d := newLoopDetector()
+	pollCall := loopCall("poll-1", "shell_job", map[string]any{"action": "poll", "job_id": "job-1"})
+	r1 := loopResult("shell_job", "job-1 [running](no output yet)", true)
+	r2 := loopResult("shell_job", "job-1 [running]\noutput:\nServer started on :8080", true)
+
+	for i := 1; i <= 5; i++ {
+		if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{r1}) {
+			t.Fatalf("poll %d with initial output should not trip", i)
+		}
+	}
+
+	// New output resets the counter
+	if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{r2}) {
+		t.Fatal("poll with changed output must reset count and not trip")
+	}
+
+	for i := 2; i <= 9; i++ {
+		if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{r2}) {
+			t.Fatalf("subsequent poll %d with new output should not trip", i)
+		}
+	}
+
+	if !d.Observe([]providers.ToolCall{pollCall}, []ToolResult{r2}) {
+		t.Fatal("10th consecutive identical poll with new output must trip")
+	}
+}
+
+func TestLoopDetector_CompletedJobPoll_TripsOnThird(t *testing.T) {
+	d := newLoopDetector()
+	pollCall := loopCall("poll-1", "shell_job", map[string]any{"action": "poll", "job_id": "job-1"})
+	completedResult := loopResult("shell_job", "job-1 [completed] (exit 0)\noutput:\nFinished", true)
+
+	if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{completedResult}) {
+		t.Fatal("first completed poll must not trip")
+	}
+	if d.Observe([]providers.ToolCall{pollCall}, []ToolResult{completedResult}) {
+		t.Fatal("second completed poll must not trip")
+	}
+	if !d.Observe([]providers.ToolCall{pollCall}, []ToolResult{completedResult}) {
+		t.Fatal("third consecutive identical completed poll must trip (limit = 3)")
+	}
+}
+
+func TestLoopDetector_RepetitiveNormalTool_TripsOnThird(t *testing.T) {
+	d := newLoopDetector()
+	readCall := loopCall("read-1", "read_file", map[string]any{"path": "main.go"})
+	readResult := loopResult("read_file", "package main\nfunc main() {}", true)
+
+	if d.Observe([]providers.ToolCall{readCall}, []ToolResult{readResult}) {
+		t.Fatal("first read must not trip")
+	}
+	if d.Observe([]providers.ToolCall{readCall}, []ToolResult{readResult}) {
+		t.Fatal("second read must not trip")
+	}
+	if !d.Observe([]providers.ToolCall{readCall}, []ToolResult{readResult}) {
+		t.Fatal("third consecutive identical read must trip (limit = 3)")
+	}
+}
+
+func TestLoopDetector_MixedBatchWithRunningJobAndNormalTool_TripsOnThird(t *testing.T) {
+	d := newLoopDetector()
+	batch := []providers.ToolCall{
+		loopCall("c1", "shell_job", map[string]any{"action": "poll", "job_id": "job-1"}),
+		loopCall("c2", "read_file", map[string]any{"path": "config.json"}),
+	}
+	results := []ToolResult{
+		loopResult("shell_job", "job-1 [running](no output yet)", true),
+		loopResult("read_file", `{"port": 8080}`, true),
+	}
+
+	if d.Observe(batch, results) {
+		t.Fatal("first mixed batch must not trip")
+	}
+	if d.Observe(batch, results) {
+		t.Fatal("second mixed batch must not trip")
+	}
+	if !d.Observe(batch, results) {
+		t.Fatal("third consecutive identical mixed batch must trip because normal tool has limit 3")
+	}
+}

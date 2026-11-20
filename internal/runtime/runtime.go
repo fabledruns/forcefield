@@ -492,3 +492,22 @@ func (r *Runtime) ReloadProvider() error {
 	}
 	return nil
 }
+
+// NewTestRuntime creates a minimal runtime instance for testing purposes.
+func NewTestRuntime(p providers.ModelProvider, extra ...tools.Tool) *Runtime {
+	manager := tools.NewManager(tools.NewRegistry())
+	for _, tool := range extra {
+		if err := manager.Register(tool); err != nil {
+			panic(err)
+		}
+	}
+	_ = manager.Register(newUpdateTaskStateTool())
+
+	return &Runtime{
+		provider:  p,
+		agent:     agent.New("test", "system", ""),
+		manager:   manager,
+		scheduler: newScheduler(manager, nil, nil, DefaultSchedulerConfig),
+		limits:    DefaultLimits,
+	}
+}

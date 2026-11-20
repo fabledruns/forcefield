@@ -347,7 +347,7 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 	}
 
 	var (
-		lease      *task.ExecutionLease
+		lease      task.Lease
 		ownsLease  bool
 		settleOnce sync.Once
 		runSettled bool
@@ -355,10 +355,10 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 
 	settleRun := func(outcome task.RunOutcome, exitCode int, summary string) {
 		settleOnce.Do(func() {
+			runSettled = true
 			if lease == nil || !lease.IsValid() {
 				return
 			}
-			runSettled = true
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_, _ = taskStore.FinishRun(settleCtx, lease, outcome, exitCode, summary)
@@ -370,13 +370,23 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			lease = binding.Lease
 			ownsLease = false
 			runID = lease.RunID()
+		} else if binding.WorkerLease != nil && binding.WorkerLease.IsValid() {
+			lease = binding.WorkerLease
+			ownsLease = false
+			runID = binding.WorkerLease.WorkerID()
+			if _, startErr := taskStore.StartWorkerRun(ctx, binding.WorkerLease, binding.SessionID, binding.StepID); startErr != nil {
+				emit(Event{Type: EventError, Err: fmt.Errorf("starting worker run %s: %w", binding.TaskID, startErr), TaskState: snapshotPtr(state)})
+				return
+			}
 		} else {
 			var startErr error
-			lease, _, startErr = taskStore.StartRunWithSession(ctx, binding.TaskID, runID, binding.SessionID, binding.StepID, task.LockOptions{Timeout: 5 * time.Second})
+			var execLease *task.ExecutionLease
+			execLease, _, startErr = taskStore.StartRunWithSession(ctx, binding.TaskID, runID, binding.SessionID, binding.StepID, task.LockOptions{Timeout: 5 * time.Second})
 			if startErr != nil {
 				emit(Event{Type: EventError, Err: fmt.Errorf("starting task run %s: %w", binding.TaskID, startErr), TaskState: snapshotPtr(state)})
 				return
 			}
+			lease = execLease
 			ownsLease = true
 		}
 	}
@@ -394,7 +404,9 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			}
 		}
 		if ownsLease && lease != nil {
-			_ = lease.Release()
+			if execLease, ok := lease.(*task.ExecutionLease); ok {
+				_ = execLease.Release()
+			}
 		}
 	}()
 
@@ -451,7 +463,9 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		}
 		iteration := state.BeginIteration()
 		if limits.MaxIterations > 0 && iteration > limits.MaxIterations {
-			r.emitBlocked(emit, state, fmt.Sprintf("stopped after %d iterations (maximum reached)", limits.MaxIterations))
+			reason := fmt.Sprintf("stopped after %d iterations (maximum reached)", limits.MaxIterations)
+			settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, reason)
+			r.emitBlocked(emit, state, reason)
 			return
 		}
 
@@ -464,9 +478,11 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 					pinnedStepID = t.ActiveStepID
 				}
 				if pinnedStepID == "" && lease != nil {
-					if advTask, advErr := taskStore.AdvanceDAGWithLease(ctx, lease); advErr == nil {
-						t = advTask
-						pinnedStepID = t.ActiveStepID
+					if execLease, ok := lease.(*task.ExecutionLease); ok {
+						if advTask, advErr := taskStore.AdvanceDAGWithLease(ctx, execLease); advErr == nil {
+							t = advTask
+							pinnedStepID = t.ActiveStepID
+						}
 					}
 				}
 				if step := t.FindStep(pinnedStepID); step != nil {
@@ -652,8 +668,8 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 				}
 
 				// Step completed! Advance DAG to next ready step
-				if lease != nil {
-					if advanced, advErr := taskStore.AdvanceDAGWithLease(ctx, lease); advErr == nil {
+				if execLease, ok := lease.(*task.ExecutionLease); ok {
+					if advanced, advErr := taskStore.AdvanceDAGWithLease(ctx, execLease); advErr == nil {
 						currentTask = advanced
 					}
 				}
@@ -694,7 +710,9 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		}
 
 		if limits.MaxToolCalls > 0 && state.ToolCallCount()+len(response.ToolCalls) > limits.MaxToolCalls {
-			r.emitBlocked(emit, state, fmt.Sprintf("stopped after %d tool calls (maximum reached)", limits.MaxToolCalls))
+			reason := fmt.Sprintf("stopped after %d tool calls (maximum reached)", limits.MaxToolCalls)
+			settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, reason)
+			r.emitBlocked(emit, state, reason)
 			return
 		}
 
@@ -784,8 +802,8 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			if pinnedStepIntent == task.IntentImplementation &&
 				((evidence.Verification.Executed && evidence.Verification.HasExitCode && evidence.Verification.ExitCode != 0) ||
 					(evidence.Tests != nil && evidence.Tests.RanTests && evidence.Tests.FailingCount > 0)) {
-				if lease != nil {
-					dec, repaired, repErr := taskStore.DiagnoseAndRepairStepWithLease(ctx, lease, pinnedStepID, evidence, nil)
+				if execLease, ok := lease.(*task.ExecutionLease); ok {
+					dec, repaired, repErr := taskStore.DiagnoseAndRepairStepWithLease(ctx, execLease, pinnedStepID, evidence, nil)
 					if repErr == nil {
 						updatedTask = repaired
 						if dec.Strategy == task.StrategySwitchToDebug {
@@ -885,13 +903,19 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			loopResults[i] = results[index]
 		}
 		if loops.Observe(loopCalls, loopResults) {
-			r.emitBlocked(emit, state, "Agent stopped: repeated tool execution detected without meaningful progress.")
+			reason := "Agent stopped: repeated tool execution detected without meaningful progress."
+			settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, reason)
+			state.SetStatus(task.StatusBlocked)
+			r.emitBlocked(emit, state, reason)
 			return
 		}
 
 		if limits.MaxConsecutiveFailures > 0 && state.ConsecutiveFailures() >= limits.MaxConsecutiveFailures {
-			r.emitBlocked(emit, state, fmt.Sprintf(
-				"stopped after %d consecutive tool failures - the agent appears stuck", state.ConsecutiveFailures()))
+			reason := fmt.Sprintf(
+				"stopped after %d consecutive tool failures - the agent appears stuck", state.ConsecutiveFailures())
+			settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, reason)
+			state.SetStatus(task.StatusBlocked)
+			r.emitBlocked(emit, state, reason)
 			return
 		}
 	}

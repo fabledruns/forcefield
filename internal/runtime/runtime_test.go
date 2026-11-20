@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -15,16 +16,30 @@ import (
 )
 
 type scriptedProvider struct {
+	mu       sync.Mutex
+	onCall   func(callIdx int)
 	turns    [][]providers.StreamEvent
 	calls    int
 	messages [][]providers.Message
 }
 
+func (p *scriptedProvider) Calls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
 func (p *scriptedProvider) StreamChat(_ context.Context, messages []providers.Message, _ []tools.Definition) (<-chan providers.StreamEvent, error) {
+	p.mu.Lock()
 	p.messages = append(p.messages, append([]providers.Message(nil), messages...))
 
-	turn := p.turns[p.calls]
+	callIdx := p.calls
+	turn := p.turns[callIdx]
 	p.calls++
+	if p.onCall != nil {
+		p.onCall(callIdx)
+	}
+	p.mu.Unlock()
 
 	events := make(chan providers.StreamEvent, len(turn))
 	for _, event := range turn {

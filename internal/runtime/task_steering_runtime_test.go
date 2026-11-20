@@ -1089,7 +1089,14 @@ func TestRuntime_TaskSteering_AcknowledgementErrorSurfacedAndRecoverable(t *test
 		t.Fatalf("enqueue steering: %v", err)
 	}
 
+	// Invalidate task file right before acknowledgement to trigger an acknowledgement error
+	taskFilePath := filepath.Join(tasksDir, pt.ID+".json")
+
 	provider := &scriptedProvider{
+		onCall: func(int) {
+			// Make task JSON invalid so AcknowledgeSteering fails on Load
+			_ = os.WriteFile(taskFilePath, []byte("{invalid-json"), 0644)
+		},
 		turns: [][]providers.StreamEvent{
 			{
 				{Text: "Turn completed by model.", Done: true},
@@ -1099,9 +1106,6 @@ func TestRuntime_TaskSteering_AcknowledgementErrorSurfacedAndRecoverable(t *test
 
 	rt := newTestRuntimeWithLimits(provider, Limits{})
 	rt.workspaceRoot = wsDir
-
-	// Invalidate task file right before acknowledgement to trigger an acknowledgement error
-	taskFilePath := filepath.Join(tasksDir, pt.ID+".json")
 
 	binding := TaskBinding{
 		TaskID:       pt.ID,
@@ -1115,12 +1119,6 @@ func TestRuntime_TaskSteering_AcknowledgementErrorSurfacedAndRecoverable(t *test
 	if err != nil {
 		t.Fatalf("StreamChat: %v", err)
 	}
-
-	// Corrupt task file on disk as soon as provider is called
-	for provider.calls == 0 {
-	}
-	// Make task JSON invalid so AcknowledgeSteering fails on Load
-	_ = os.WriteFile(taskFilePath, []byte("{invalid-json"), 0644)
 
 	var gotErrorEvent bool
 	for e := range events {

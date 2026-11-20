@@ -382,6 +382,8 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 		}
 	case status == runtime.StatusVerified:
 		exitCode = 0
+	case status == runtime.StatusBlocked:
+		exitCode = recovery.ExitNeedsHuman
 	}
 	final := orchevents.Event{
 		Type:       finalType,
