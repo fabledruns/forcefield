@@ -30,12 +30,22 @@ retry.
 
 | Code | Name | Meaning |
 | ---- | ---- | ------- |
-| 0 | `ExitOK` | Ran to `EventDone` with verification established (`StatusVerified`, which includes plain chat with no tool calls). |
+| 0 | `ExitOK` | Ran to `EventDone` with verification established (`StatusVerified`, which includes plain chat with no tool calls). For persistent tasks, also returned when a DAG step progresses successfully and yields the run (`RunYieldedBudget`) because subsequent unblocked DAG steps remain. |
 | 2 | `ExitTerminal` | Runtime-enforced stop (`EventBlocked`) or non-transient failure. Needs a human fix. |
 | 3 | `ExitRetryable` | Transient interruption (rate limit, 5xx, timeout, connection). Safe for supervised restart. |
 | 4 | `ExitNeedsHuman` | Cancelled or stalled on denials. Never auto-restarted. |
 | 5 | `ExitUnverified` | Ran to `EventDone` without verification (`StatusPartial`, `StatusBlocked`, or `StatusFailed` on a finished turn). Output may be printed, but the process reports failure. Needs human review. Never auto-restarted. |
+| 6 | `ExitYieldedBudget` | Bounded run yielded cleanly on turn, iteration, or token budget exhaustion (`RunYieldedBudget`). In supervised mode, continues immediately to the next bounded run without exponential backoff or consuming restart budget. Distinct from normal DAG-step progression yielding with `ExitOK` (0). |
+| 7 | `ExitPaused` | Graceful pause requested by an operator (`/pause` command or SIGINT pause trap). Settles the active run as `RunInterrupted`. Releases execution leases cleanly; supervisor halts immediately and never auto-restarts. |
 | 1 | Supervisor failure | Spawn/wait failure or unknown child code. Never a run outcome. |
+
+### Yielding, Budget Exhaustion, and Operator Pause
+
+The recovery contract enforces a strict distinction between three operational conditions:
+
+1. **Successful DAG-step progression (`ExitOK = 0` / `RunYieldedBudget`):** When a run successfully completes the verification contract of an active DAG step and advances the plan, but subsequent unblocked steps remain, the run concludes cleanly with outcome `RunYieldedBudget` and exit code `ExitOK (0)`. The operating system and supervisor observe success while recognizing that execution has yielded until the next run.
+2. **Turn, iteration, or token budget exhaustion (`ExitYieldedBudget = 6` / `RunYieldedBudget`):** When a run exhausts its per-run turn, iteration, or token ceilings before the active step completes, it yields with outcome `RunYieldedBudget` and exit code `ExitYieldedBudget (6)`. In supervised mode, this triggers an immediate continuation attempt without consuming the restart budget or applying exponential backoff.
+3. **Operator-requested pause (`ExitPaused = 7` / `RunInterrupted`):** When an operator issues the `/pause` command or sends a SIGINT signal, execution is cancelled with `task.ErrPauseRequested`. The active run settles as `RunInterrupted` with exit code `ExitPaused (7)`, flushes the session checkpoint, and releases Tier 2 execution leases (`.run.lock`). It must never be described or recorded as `ExitOK (0)`, and supervisors must halt immediately without restarting.
 
 Classification reuses `providers.IsTransient`; there is no second
 retryability system. Done wins over earlier denials; denied-only
@@ -48,10 +58,13 @@ must treat output as unreviewed, not as success.
 ## Supervision
 
 `Supervise` runs child attempts until one parks. Only `ExitRetryable`
-restarts while the budget allows; verified success, terminal failure,
-unverified completion, cancellation/denial, spawn/wait failures, and
-unknown codes all stop immediately. An exhausted budget stops with the
-last code.
+restarts with exponential backoff while the restart budget allows;
+`ExitYieldedBudget` (6) continues immediately to the next bounded run
+without backoff and without consuming restart budget; verified success
+(`ExitOK` 0), terminal failure (`ExitTerminal` 2), unverified completion
+(`ExitUnverified` 5), cancellation/denial (`ExitNeedsHuman` 4), operator
+pause (`ExitPaused` 7), spawn/wait failures, and unknown codes all stop
+immediately. An exhausted budget stops with the last code.
 
 The supervisor loop stays in-memory and exact. `NoteSupervisorRestart`,
 `NoteSupervisorExhausted`, and `ClearSupervisor` mirror its counter
@@ -61,8 +74,8 @@ process being killed and restarted:
 - Record a committed retry before the backoff wait, so a kill during
   backoff resumes with remaining budget.
 - Latch exhaustion; a latched episode refuses further restarts.
-- Clear on terminal child outcomes (0/2/4/5); terminal failures never
-  accumulate retry state.
+- Clear on terminal child outcomes (0/2/4/5/7); terminal failures,
+  clean completions, and operator pauses never accumulate retry state.
 
 Helpers are nil-session safe and set values absolutely so replay
 converges. They run synchronously between child exit and the next

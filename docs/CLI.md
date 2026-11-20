@@ -91,6 +91,61 @@ ff bench report [run-id]
 
 See [Benchmarks](Benchmarks.md) for full task definitions, scoring, and report specifications.
 
+### `ff swarm`
+
+Manages and executes multi-agent swarm projects under the Babbage task controller. Swarm decomposes large engineering objectives into multi-agent DAGs, schedules independent steps concurrently with collision-prevention locking, and persists project coordination state in `<project-id>.swarm.json`.
+
+```bash
+# Decompose and create a new multi-agent swarm project
+ff swarm create "Build an authenticated Go HTTP server" --concurrency 4 --agent coding
+
+# Execute the swarm orchestrator loop
+ff swarm run <project-id>
+
+# Resume a paused or yielding swarm project
+ff swarm resume <project-id>
+
+# Inspect project DAG status, worker assignments, and integration checks
+ff swarm status <project-id>
+
+# List all swarm projects in the local store
+ff swarm status
+
+# Inspect active workers and heartbeat health
+ff swarm workers <project-id>
+
+# Gracefully pause a running swarm project
+ff swarm pause <project-id> "operator pause"
+
+# Permanently cancel a swarm project
+ff swarm cancel <project-id> "abandoned"
+
+# Inspect integration verification history or run on-demand test suite
+ff swarm integration <project-id>
+ff swarm integration <project-id> --run
+```
+
+### `ff task create <objective>`
+
+Initializes and persists a new Babbage persistent task in `.forcefield/tasks/<task-id>.json` without starting an execution run.
+
+```bash
+ff task create "Build a small Go HTTP server"
+ff task create Build a small Go HTTP server --title "Go HTTP Server" --intent implementation
+ff task create "Refactor Auth" --id auth-v2 --max-turns 15 --max-runs 5 --max-iterations 50
+```
+
+Flags:
+- `--title <string>`: Short descriptive title. Defaults to `<objective>`.
+- `--id <string>`: Custom deterministic task identifier. Defaults to UUID v4. Must satisfy filesystem task ID validation (no slashes, colons, or traversal).
+- `--intent <string>`: Initial plan step intent (`implementation`, `research`, `debugging`, `verification`). Defaults to `implementation`.
+- `--target <path>`: Declared target file path (repeatable). Optional. When omitted on an implementation step, targets are dynamically adopted from the agent's first legitimate workspace file modification (bootstrap mode).
+- `--max-turns <int>`: Cap on model-turn iterations per single run attempt. Defaults to `30`.
+- `--max-runs <int>`: Cap on total execution runs across task lifetime. Defaults to `10`.
+- `--max-iterations <int>`: Cap on cumulative iterations across all runs. Defaults to `0` (unlimited).
+
+Task creation is strictly local, offline, and deterministic. It initializes the task with status `pending`, creates a single ready initial step (`step-1`, status `ready`, intent matching `--intent`), and sets `active_step_id: "step-1"`. If `--target` is omitted for an implementation step, `dynamic_targets: true` is enabled, permitting workspace exploration without premature stall and dynamically adopting declared targets upon the first verified workspace file write. It does not contact any model provider, generate additional DAG steps, or initiate task execution. To execute the task after creation, run `ff task run <task-id>`.
+
 ## Run evidence (v1.6)
 
 `ff run` persists every headless run as a session (resumable via `--resume`) and writes a
