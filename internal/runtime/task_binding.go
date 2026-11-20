@@ -14,6 +14,7 @@ type TaskBinding struct {
 	Store        *task.Store
 	WorkspaceDir string
 	Lease        *task.ExecutionLease
+	WorkerLease  *task.WorkerLease
 }
 
 // ResolveStore returns the configured store or falls back to task.DefaultStore().

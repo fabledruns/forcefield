@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"forcefield/internal/providers"
@@ -528,5 +529,161 @@ func TestRuntime_ChangedPinnedIntent_FailsClosed(t *testing.T) {
 	}
 	if !errors.Is(errEvent.Err, task.ErrIntentMismatch) {
 		t.Errorf("error = %v, want ErrIntentMismatch", errEvent.Err)
+	}
+}
+
+func TestRuntime_DynamicTargetBootstrap_FullLifecycle(t *testing.T) {
+	tasksDir := filepath.Join(t.TempDir(), "tasks")
+	wsDir := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	store := task.NewStore(tasksDir)
+
+	// Pre-create config.json in workspace to explore
+	if err := os.WriteFile(filepath.Join(wsDir, "config.json"), []byte("{\"port\": 8080}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pt := task.NewTask("task-bootstrap-runtime", "Build Go HTTP Server")
+	pt.Steps = []task.PlanStep{
+		{
+			ID:             "step-1",
+			Title:          "Build HTTP Server",
+			Intent:         task.IntentImplementation,
+			Status:         task.StepReady,
+			DynamicTargets: true,
+		},
+	}
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save initial task: %v", err)
+	}
+
+	// Multi-turn script:
+	// Turn 1: read_file "config.json" (Exploration: should not stall)
+	// Turn 2: write_file "server.go" (First valid modification: should adopt server.go as target)
+	// Turn 3: write_file "server.go" with novel content (Continue implementation: should evaluate progress)
+	// Turn 4: write_file "unrelated.go" (Attempt out-of-scope edit: should stall for out-of-scope)
+	// Turn 5: done conversing
+	provider := &scriptedProvider{
+		turns: [][]providers.StreamEvent{
+			// Turn 1: Explore
+			{
+				{
+					ToolCalls: []providers.ToolCall{
+						{
+							ID:        "call-explore",
+							Name:      "read_file",
+							Arguments: map[string]any{"path": "config.json"},
+						},
+					},
+				},
+				{Done: true},
+			},
+			// Turn 2: Adopt targets by writing server.go
+			{
+				{
+					ToolCalls: []providers.ToolCall{
+						{
+							ID:   "call-write-server-1",
+							Name: "write_file",
+							Arguments: map[string]any{
+								"path":    "server.go",
+								"content": "package main\n\nfunc main() {}\n",
+							},
+						},
+					},
+				},
+				{Done: true},
+			},
+			// Turn 3: Continue implementation on server.go
+			{
+				{
+					ToolCalls: []providers.ToolCall{
+						{
+							ID:   "call-write-server-2",
+							Name: "write_file",
+							Arguments: map[string]any{
+								"path":    "server.go",
+								"content": "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"listening\") }\n",
+							},
+						},
+					},
+				},
+				{Done: true},
+			},
+			// Turn 4: Out-of-scope edit to unrelated.go
+			{
+				{
+					ToolCalls: []providers.ToolCall{
+						{
+							ID:   "call-write-unrelated",
+							Name: "write_file",
+							Arguments: map[string]any{
+								"path":    "unrelated.go",
+								"content": "package other\n",
+							},
+						},
+					},
+				},
+				{Done: true},
+			},
+			// Turn 5: Finish conversing
+			{
+				{Text: "Implementation completed with out-of-scope attempt.", Done: true},
+			},
+		},
+	}
+
+	readFile := mockReadFileTool{workspaceDir: wsDir}
+	writeFile := mockWriteFileTool{workspaceDir: wsDir}
+	rt := newTestRuntimeWithLimits(provider, Limits{}, readFile, writeFile)
+	rt.workspaceRoot = wsDir
+
+	binding := TaskBinding{
+		TaskID:       pt.ID,
+		StepID:       "step-1",
+		Store:        store,
+		WorkspaceDir: wsDir,
+	}
+	ctx := WithTaskBinding(context.Background(), binding)
+
+	events, err := rt.StreamChat(ctx, []providers.Message{{Role: providers.UserRole, Content: "Build HTTP server"}})
+	if err != nil {
+		t.Fatalf("StreamChat: %v", err)
+	}
+
+	_, done, errEvent := collectEvents(events)
+	if errEvent != nil {
+		t.Fatalf("unexpected runtime error: %v", errEvent.Err)
+	}
+	if done == nil {
+		t.Fatal("expected EventDone")
+	}
+
+	// Inspect the resulting task state on disk
+	finalTask, err := store.Load(pt.ID)
+	if err != nil {
+		t.Fatalf("store.Load failed: %v", err)
+	}
+	s := finalTask.FindStep("step-1")
+	if s == nil {
+		t.Fatal("step-1 not found")
+	}
+
+	// 1. Target files must have been adopted as ["server.go"]
+	if len(s.TargetFiles) != 1 || s.TargetFiles[0] != "server.go" {
+		t.Errorf("TargetFiles = %v, want [server.go]", s.TargetFiles)
+	}
+	// 2. DynamicTargets must have flipped to false upon adoption
+	if s.DynamicTargets {
+		t.Errorf("DynamicTargets = true, want false after adoption")
+	}
+	// 3. Turn 4's out-of-scope write to unrelated.go must have stalled the step (stall streak 1)
+	if s.Progress == nil || s.Progress.StallStreak != 1 {
+		t.Errorf("stall streak = %d, want 1 after out-of-scope edit", s.Progress.StallStreak)
+	}
+	if !strings.Contains(s.Progress.LastReason, "unrelated file modifications outside target scope") {
+		t.Errorf("last reason = %q, want mention of unrelated file modifications outside target scope", s.Progress.LastReason)
 	}
 }
