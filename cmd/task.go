@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -40,7 +41,37 @@ var (
 	taskRearmStep     string
 	taskRearmReason   string
 	taskRearmOperator string
+
+	taskCreateTitle         string
+	taskCreateID            string
+	taskCreateMaxTurns      int
+	taskCreateMaxRuns       int
+	taskCreateMaxIterations int
+	taskCreateIntent        string
+	taskCreateTargets       []string
+	taskCreateVerify        string
 )
+
+func resetTaskCreateFlags(cmd *cobra.Command) {
+	taskCreateTitle = ""
+	taskCreateID = ""
+	taskCreateMaxTurns = 30
+	taskCreateMaxRuns = 10
+	taskCreateMaxIterations = 0
+	taskCreateIntent = "implementation"
+	taskCreateTargets = nil
+	taskCreateVerify = ""
+	if cmd != nil && cmd.Flags() != nil {
+		_ = cmd.Flags().Set("title", "")
+		_ = cmd.Flags().Set("id", "")
+		_ = cmd.Flags().Set("max-turns", "30")
+		_ = cmd.Flags().Set("max-runs", "10")
+		_ = cmd.Flags().Set("max-iterations", "0")
+		_ = cmd.Flags().Set("intent", "implementation")
+		_ = cmd.Flags().Set("target", "")
+		_ = cmd.Flags().Set("verify", "")
+	}
+}
 
 var taskCmd = &cobra.Command{
 	Use:   "task",
@@ -49,6 +80,134 @@ var taskCmd = &cobra.Command{
 
 Persistent tasks maintain durable plan DAGs, multi-run budgets, anti-stall
 evaluations, human steering directives, and non-destructive workspaces across runs.`,
+}
+
+var taskCreateCmd = &cobra.Command{
+	Use:   "create <objective>",
+	Short: "Initialize and persist a new persistent task",
+	Long: `Initialize and persist a valid Babbage persistent task without starting an execution run.
+
+The task is created in pending state with an initial ready step (step-1) matching the
+specified intent, ready for subsequent execution via 'ff task run <task-id>'.`,
+	Args: cobra.MinimumNArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		defer resetTaskCreateFlags(cmd)
+
+		objective := strings.TrimSpace(strings.Join(args, " "))
+		if objective == "" {
+			return errors.New("task objective cannot be empty")
+		}
+
+		title := strings.TrimSpace(taskCreateTitle)
+		if title == "" {
+			title = objective
+		}
+
+		taskID := strings.TrimSpace(taskCreateID)
+		if taskID != "" && !task.ValidID(taskID) {
+			return fmt.Errorf("%w: %q", task.ErrInvalidTaskID, taskID)
+		}
+
+		var stepIntent task.StepIntent
+		switch strings.ToLower(strings.TrimSpace(taskCreateIntent)) {
+		case string(task.IntentResearch):
+			stepIntent = task.IntentResearch
+		case string(task.IntentImplementation), "":
+			stepIntent = task.IntentImplementation
+		case string(task.IntentDebugging):
+			stepIntent = task.IntentDebugging
+		case string(task.IntentVerification):
+			stepIntent = task.IntentVerification
+		default:
+			return fmt.Errorf("invalid intent %q: must be one of research, implementation, debugging, verification", taskCreateIntent)
+		}
+
+		if taskCreateMaxTurns < 0 {
+			return fmt.Errorf("invalid --max-turns (%d): must be non-negative", taskCreateMaxTurns)
+		}
+		if taskCreateMaxRuns < 0 {
+			return fmt.Errorf("invalid --max-runs (%d): must be non-negative", taskCreateMaxRuns)
+		}
+		if taskCreateMaxIterations < 0 {
+			return fmt.Errorf("invalid --max-iterations (%d): must be non-negative", taskCreateMaxIterations)
+		}
+
+		var t *task.PersistentTask
+		if taskID != "" {
+			t = task.NewTaskWithID(taskID, title, objective)
+		} else {
+			t = task.NewTask(title, objective)
+		}
+
+		t.Budget.MaxTurnsPerRun = taskCreateMaxTurns
+		t.Budget.MaxRuns = taskCreateMaxRuns
+		t.Budget.MaxIterations = taskCreateMaxIterations
+
+		initialStep := task.PlanStep{
+			ID:     "step-1",
+			Title:  title,
+			Intent: stepIntent,
+			Status: task.StepReady,
+		}
+		if len(taskCreateTargets) > 0 {
+			canonicalTargets, err := task.CanonicalizeTargetFiles(taskCreateTargets)
+			if err != nil {
+				return fmt.Errorf("invalid target file declaration: %w", err)
+			}
+			initialStep.TargetFiles = canonicalTargets
+			initialStep.DynamicTargets = false
+		} else {
+			if stepIntent == task.IntentImplementation {
+				initialStep.DynamicTargets = true
+			}
+		}
+
+		if strings.TrimSpace(taskCreateVerify) != "" {
+			initialStep.Evidence.VerificationCmd = strings.Fields(taskCreateVerify)
+		} else {
+			wsRoot, _ := runtime.ResolveWorkspace(nil)
+			if wsRoot == "" {
+				wsRoot, _ = os.Getwd()
+			}
+			if _, err := os.Stat(filepath.Join(wsRoot, "go.mod")); err == nil {
+				initialStep.Evidence.VerificationCmd = []string{"go", "test", "./..."}
+			}
+		}
+
+		t.Steps = []task.PlanStep{initialStep}
+		t.ActiveStepID = "step-1"
+
+		store, err := taskStoreResolver()
+		if err != nil {
+			return err
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		if err := store.CreateTask(ctx, t); err != nil {
+			return fmt.Errorf("creating task: %w", err)
+		}
+
+		taskPath, _ := store.TaskPath(t.ID)
+		w := cmd.OutOrStdout()
+		iterStr := "unlimited"
+		if t.Budget.MaxIterations > 0 {
+			iterStr = fmt.Sprintf("%d", t.Budget.MaxIterations)
+		}
+		fmt.Fprintf(w, "Task created successfully:\n")
+		fmt.Fprintf(w, "  ID:             %s\n", t.ID)
+		fmt.Fprintf(w, "  Title:          %s\n", t.Title)
+		fmt.Fprintf(w, "  Status:         %s\n", t.Status)
+		fmt.Fprintf(w, "  Initial Step:   step-1 (%s, %s)\n", stepIntent, task.StepReady)
+		fmt.Fprintf(w, "  Budget:         max_runs=%d, max_turns/run=%d, max_iterations=%s, max_macro_stalls=%d\n",
+			t.Budget.MaxRuns, t.Budget.MaxTurnsPerRun, iterStr, t.Budget.EffectiveMaxMacroStalls())
+		fmt.Fprintf(w, "  Store Path:     %s\n", taskPath)
+		fmt.Fprintf(w, "\nNext steps:\n")
+		fmt.Fprintf(w, "  Execute this task:    ff task run %s\n", t.ID)
+		fmt.Fprintf(w, "  Inspect status:       ff task status %s\n", t.ID)
+		return nil
+	},
 }
 
 var taskRunCmd = &cobra.Command{
@@ -514,6 +673,8 @@ func printTaskDetails(w io.Writer, store *task.Store, t *task.PersistentTask) {
 			fmt.Fprintf(w, "     Title: %s\n", s.Title)
 			if len(s.TargetFiles) > 0 {
 				fmt.Fprintf(w, "     Targets: %s\n", strings.Join(s.TargetFiles, ", "))
+			} else if s.DynamicTargets {
+				fmt.Fprintf(w, "     Targets: [dynamic bootstrap]\n")
 			}
 			if s.Progress != nil {
 				stallsSince, _ := s.Progress.StallsSinceLastGrant()
@@ -558,6 +719,15 @@ func printTaskDetails(w io.Writer, store *task.Store, t *task.PersistentTask) {
 }
 
 func init() {
+	taskCreateCmd.Flags().StringVar(&taskCreateTitle, "title", "", "short descriptive title (defaults to objective)")
+	taskCreateCmd.Flags().StringVar(&taskCreateID, "id", "", "custom deterministic task ID (defaults to UUID v4)")
+	taskCreateCmd.Flags().IntVar(&taskCreateMaxTurns, "max-turns", 30, "cap model turns per run attempt")
+	taskCreateCmd.Flags().IntVar(&taskCreateMaxRuns, "max-runs", 10, "cap total execution runs across task lifetime")
+	taskCreateCmd.Flags().IntVar(&taskCreateMaxIterations, "max-iterations", 0, "cap cumulative iterations across all runs (0 = unlimited)")
+	taskCreateCmd.Flags().StringVar(&taskCreateIntent, "intent", "implementation", "initial step intent (research, implementation, debugging, verification)")
+	taskCreateCmd.Flags().StringSliceVar(&taskCreateTargets, "target", nil, "declared target file path (repeatable)")
+	taskCreateCmd.Flags().StringVar(&taskCreateVerify, "verify", "", "verification command to authorize for step completion")
+
 	taskRunCmd.Flags().IntVar(&taskMaxTurns, "max-turns", 0, "cap model-turn iterations for this run attempt (0 keeps default)")
 	taskResumeCmd.Flags().IntVar(&taskMaxTurns, "max-turns", 0, "cap model-turn iterations for this resume attempt (0 keeps default)")
 
@@ -565,6 +735,7 @@ func init() {
 	taskRearmCmd.Flags().StringVar(&taskRearmReason, "reason", "operator grant via CLI", "reason for the rearm grant")
 	taskRearmCmd.Flags().StringVar(&taskRearmOperator, "operator", "", "operator identity (defaults to current user)")
 
+	taskCmd.AddCommand(taskCreateCmd)
 	taskCmd.AddCommand(taskRunCmd)
 	taskCmd.AddCommand(taskStatusCmd)
 	taskCmd.AddCommand(taskPauseCmd)
