@@ -1,7 +1,9 @@
 package task_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -560,6 +562,241 @@ func TestTaskStore_IncompleteRecord_RecoversGracefully(t *testing.T) {
 	// Validating the recovered task must succeed
 	if err := loaded.Validate(); err != nil {
 		t.Errorf("recovered sparse task failed validation: %v", err)
+	}
+}
+
+func TestTaskStore_CreateTask_Success(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+	ctx := context.Background()
+
+	taskItem := task.NewTaskWithID("task-create-01", "Create Engine", "Test CreateTask persistence")
+	taskItem.Budget.MaxRuns = 8
+	taskItem.Steps = []task.PlanStep{
+		{
+			ID:     "step-1",
+			Title:  taskItem.Title,
+			Intent: task.IntentImplementation,
+			Status: task.StepReady,
+		},
+	}
+	taskItem.ActiveStepID = "step-1"
+
+	if err := store.CreateTask(ctx, taskItem); err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+
+	taskPath, err := store.TaskPath(taskItem.ID)
+	if err != nil {
+		t.Fatalf("TaskPath failed: %v", err)
+	}
+	if _, err := os.Stat(taskPath); err != nil {
+		t.Fatalf("task file not found on disk: %v", err)
+	}
+
+	loaded, err := store.Load(taskItem.ID)
+	if err != nil {
+		t.Fatalf("failed to load created task: %v", err)
+	}
+	if loaded.ID != "task-create-01" {
+		t.Errorf("expected ID task-create-01, got %s", loaded.ID)
+	}
+	if loaded.Title != "Create Engine" {
+		t.Errorf("expected Title %q, got %q", "Create Engine", loaded.Title)
+	}
+	if loaded.Status != task.TaskPending {
+		t.Errorf("expected Status pending, got %s", loaded.Status)
+	}
+	if loaded.Budget.MaxRuns != 8 {
+		t.Errorf("expected MaxRuns 8, got %d", loaded.Budget.MaxRuns)
+	}
+	if len(loaded.Steps) != 1 || loaded.Steps[0].ID != "step-1" {
+		t.Fatalf("expected 1 step with ID step-1, got %+v", loaded.Steps)
+	}
+	if loaded.ActiveStepID != "step-1" {
+		t.Errorf("expected ActiveStepID step-1, got %s", loaded.ActiveStepID)
+	}
+}
+
+func TestTaskStore_CreateTask_NilTask(t *testing.T) {
+	store := task.NewStore(t.TempDir())
+	err := store.CreateTask(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected error creating nil task, got nil")
+	}
+	if err.Error() != "cannot create nil task" {
+		t.Errorf("expected 'cannot create nil task', got %v", err)
+	}
+}
+
+func TestTaskStore_CreateTask_InvalidTask(t *testing.T) {
+	store := task.NewStore(t.TempDir())
+	ctx := context.Background()
+
+	// Invalid ID
+	t1 := task.NewTaskWithID("../invalid/id", "Bad ID", "Objective")
+	if err := store.CreateTask(ctx, t1); err == nil {
+		t.Fatal("expected error for invalid task ID, got nil")
+	} else if !errors.Is(err, task.ErrInvalidTaskID) {
+		t.Errorf("expected ErrInvalidTaskID, got %v", err)
+	}
+
+	// Invalid Task Content (empty Title)
+	t2 := task.NewTaskWithID("task-no-title", "", "Objective")
+	if err := store.CreateTask(ctx, t2); err == nil {
+		t.Fatal("expected error for empty task title, got nil")
+	}
+
+	// Invalid Task Content (empty Objective)
+	t3 := task.NewTaskWithID("task-no-obj", "Title", "")
+	if err := store.CreateTask(ctx, t3); err == nil {
+		t.Fatal("expected error for empty task objective, got nil")
+	}
+}
+
+func TestTaskStore_CreateTask_DuplicateID(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+	ctx := context.Background()
+
+	taskID := "task-dup-check"
+	t1 := task.NewTaskWithID(taskID, "First Creation", "Original objective")
+	t1.Budget.MaxRuns = 5
+
+	if err := store.CreateTask(ctx, t1); err != nil {
+		t.Fatalf("first CreateTask failed: %v", err)
+	}
+
+	// Second creation attempt with same ID
+	t2 := task.NewTaskWithID(taskID, "Second Creation", "Conflicting objective")
+	t2.Budget.MaxRuns = 20
+
+	err := store.CreateTask(ctx, t2)
+	if err == nil {
+		t.Fatal("expected duplicate CreateTask to fail, got nil")
+	}
+	if !errors.Is(err, task.ErrTaskExists) {
+		t.Fatalf("expected ErrTaskExists, got: %v", err)
+	}
+
+	// Verify original file was preserved without modification
+	loaded, err := store.Load(taskID)
+	if err != nil {
+		t.Fatalf("failed to load task after duplicate attempt: %v", err)
+	}
+	if loaded.Title != "First Creation" {
+		t.Errorf("original task was mutated: Title = %q, want %q", loaded.Title, "First Creation")
+	}
+	if loaded.Objective != "Original objective" {
+		t.Errorf("original task was mutated: Objective = %q, want %q", loaded.Objective, "Original objective")
+	}
+	if loaded.Budget.MaxRuns != 5 {
+		t.Errorf("original task budget was mutated: MaxRuns = %d, want 5", loaded.Budget.MaxRuns)
+	}
+}
+
+func TestTaskStore_CreateTask_LockContentionAndConcurrency(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+	ctx := context.Background()
+	taskID := "task-concurrent-barrier"
+
+	const concurrency = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	barrier := make(chan struct{})
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-barrier
+			item := task.NewTaskWithID(taskID, fmt.Sprintf("Candidate %d", idx), fmt.Sprintf("Objective %d", idx))
+			item.Steps = []task.PlanStep{
+				{
+					ID:     "step-1",
+					Title:  item.Title,
+					Intent: task.IntentImplementation,
+					Status: task.StepReady,
+				},
+			}
+			item.ActiveStepID = "step-1"
+			errs <- store.CreateTask(ctx, item)
+		}(i)
+	}
+
+	close(barrier)
+	wg.Wait()
+	close(errs)
+
+	successCount := 0
+	collisionCount := 0
+	for err := range errs {
+		if err == nil {
+			successCount++
+		} else if errors.Is(err, task.ErrTaskExists) {
+			collisionCount++
+		} else {
+			t.Fatalf("unexpected error during concurrent create: %v", err)
+		}
+	}
+
+	if successCount != 1 {
+		t.Fatalf("expected exactly 1 successful creation, got %d", successCount)
+	}
+	if collisionCount != concurrency-1 {
+		t.Fatalf("expected exactly %d collisions with ErrTaskExists, got %d", concurrency-1, collisionCount)
+	}
+
+	// Verify loaded record on disk is valid and uncorrupted
+	loaded, err := store.Load(taskID)
+	if err != nil {
+		t.Fatalf("failed to load task after concurrent creates: %v", err)
+	}
+	if loaded.ID != taskID {
+		t.Errorf("expected ID %s, got %s", taskID, loaded.ID)
+	}
+	if err := loaded.Validate(); err != nil {
+		t.Errorf("persisted task failed validation: %v", err)
+	}
+}
+
+func TestTaskStore_CreateTask_DirectoryCreationAndPermissions(t *testing.T) {
+	tempDir := t.TempDir()
+	nestedStoreDir := filepath.Join(tempDir, "deeply", "nested", "tasks")
+	store := task.NewStore(nestedStoreDir)
+	ctx := context.Background()
+
+	taskItem := task.NewTaskWithID("task-perm-01", "Perm Title", "Perm Objective")
+	taskItem.Steps = []task.PlanStep{
+		{
+			ID:     "step-1",
+			Title:  taskItem.Title,
+			Intent: task.IntentResearch,
+			Status: task.StepReady,
+		},
+	}
+	taskItem.ActiveStepID = "step-1"
+
+	if err := store.CreateTask(ctx, taskItem); err != nil {
+		t.Fatalf("CreateTask in non-existent directory failed: %v", err)
+	}
+
+	dirInfo, err := os.Stat(nestedStoreDir)
+	if err != nil {
+		t.Fatalf("failed to stat nested store dir: %v", err)
+	}
+	if !dirInfo.IsDir() {
+		t.Fatalf("expected %s to be directory", nestedStoreDir)
+	}
+
+	taskPath, _ := store.TaskPath(taskItem.ID)
+	fileInfo, err := os.Stat(taskPath)
+	if err != nil {
+		t.Fatalf("failed to stat task file: %v", err)
+	}
+	if fileInfo.IsDir() {
+		t.Fatalf("expected %s to be regular file", taskPath)
 	}
 }
 

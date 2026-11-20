@@ -82,11 +82,15 @@ func (h *FileRevisionHistory) Capacity() int {
 }
 
 // normalizePath returns a clean, canonical forward-slash relative representation of path,
-// independent of host platform directory separators.
+// independent of host platform directory separators. The workspace root directory is
+// represented consistently as ".".
 func normalizePath(path string) string {
 	raw := strings.TrimSpace(path)
-	if raw == "" || raw == "." || raw == "/" {
+	if raw == "" {
 		return ""
+	}
+	if raw == "." {
+		return "."
 	}
 	// Convert Windows backslashes to forward slashes before calling filepath.Clean
 	// so normalization produces identical forward-slash paths regardless of whether
@@ -94,7 +98,10 @@ func normalizePath(path string) string {
 	raw = strings.ReplaceAll(raw, "\\", "/")
 	clean := filepath.ToSlash(filepath.Clean(raw))
 	clean = strings.TrimPrefix(clean, "./")
-	if clean == "." || clean == "/" || clean == "" {
+	if clean == "" || clean == "." {
+		return "."
+	}
+	if clean == "/" {
 		return ""
 	}
 	return clean
@@ -131,7 +138,7 @@ func (h *FileRevisionHistory) Inspect(path, hash string) (ContentTransition, int
 	}
 	clean := normalizePath(path)
 	normHash, ok := normalizeHash(hash)
-	if clean == "" || !ok {
+	if clean == "" || clean == "." || !ok {
 		return TransitionInvalid, -1
 	}
 	past, ok := h.revisions[clean]
@@ -159,7 +166,7 @@ func (h *FileRevisionHistory) Observe(path, hash string) (ContentTransition, int
 	}
 	clean := normalizePath(path)
 	normHash, ok := normalizeHash(hash)
-	if clean == "" || !ok {
+	if clean == "" || clean == "." || !ok {
 		return TransitionInvalid, -1
 	}
 	transition, priorIdx := h.Inspect(clean, normHash)
@@ -184,7 +191,7 @@ func (h *FileRevisionHistory) GetHistory(path string) []string {
 		return nil
 	}
 	clean := normalizePath(path)
-	if clean == "" {
+	if clean == "" || clean == "." {
 		return nil
 	}
 	past := h.revisions[clean]
@@ -202,7 +209,7 @@ func (h *FileRevisionHistory) LatestHash(path string) (string, bool) {
 		return "", false
 	}
 	clean := normalizePath(path)
-	if clean == "" {
+	if clean == "" || clean == "." {
 		return "", false
 	}
 	past := h.revisions[clean]
@@ -327,6 +334,7 @@ type ProgressAssessment struct {
 	NovelSymbols       []string        `json:"novel_symbols,omitempty"`
 	HasVerifiedAdvance bool            `json:"has_verified_advance"`
 	DiagnosticFiles    []string        `json:"diagnostic_files,omitempty"`
+	ResetStallStreak   bool            `json:"reset_stall_streak,omitempty"`
 }
 
 // StepEvaluationHistory maintains the multi-turn state needed to evaluate

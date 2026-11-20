@@ -247,3 +247,73 @@ func TestHashTargetFile(t *testing.T) {
 		t.Fatal("expected error for traversal path, got nil")
 	}
 }
+
+func TestValidateAdoptableTargetPaths(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// Create valid files
+	file1 := filepath.Join(wsDir, "main.go")
+	if err := os.WriteFile(file1, []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(wsDir, "pkg")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file2 := filepath.Join(subDir, "server.go")
+	if err := os.WriteFile(file2, []byte("package pkg\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid candidates with workspaceRoot
+	got, err := task.ValidateAdoptableTargetPaths([]string{"main.go", "pkg/server.go", "./main.go"}, wsDir)
+	if err != nil {
+		t.Fatalf("unexpected error for valid files: %v", err)
+	}
+	expected := []string{"main.go", "pkg/server.go"}
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("ValidateAdoptableTargetPaths = %v, want %v", got, expected)
+	}
+
+	// 2. Valid candidates without workspaceRoot (lexical validation)
+	gotLex, err := task.ValidateAdoptableTargetPaths([]string{"pkg/server.go", "main.go"})
+	if err != nil {
+		t.Fatalf("unexpected error for lexical files: %v", err)
+	}
+	if !reflect.DeepEqual(gotLex, expected) {
+		t.Errorf("lexical ValidateAdoptableTargetPaths = %v, want %v", gotLex, expected)
+	}
+
+	// 3. Sensitive file rejected
+	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET=123\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = task.ValidateAdoptableTargetPaths([]string{"main.go", ".env"}, wsDir)
+	if err == nil || !errors.Is(err, task.ErrSensitiveTargetPath) {
+		t.Errorf("expected ErrSensitiveTargetPath for .env, got: %v", err)
+	}
+
+	// 4. Directory rejected
+	_, err = task.ValidateAdoptableTargetPaths([]string{"pkg"}, wsDir)
+	if err == nil {
+		t.Error("expected error for directory path, got nil")
+	}
+
+	// 5. Traversal escaping workspace rejected
+	_, err = task.ValidateAdoptableTargetPaths([]string{"../outside.go"}, wsDir)
+	if err == nil {
+		t.Error("expected error for traversal path, got nil")
+	}
+
+	// 6. Absolute path rejected
+	_, err = task.ValidateAdoptableTargetPaths([]string{"/etc/hosts"}, wsDir)
+	if err == nil {
+		t.Error("expected error for absolute path, got nil")
+	}
+
+	// 7. Empty candidates returns empty slice
+	empty, err := task.ValidateAdoptableTargetPaths(nil, wsDir)
+	if err != nil || len(empty) != 0 {
+		t.Errorf("expected empty slice, got: %v, err: %v", empty, err)
+	}
+}

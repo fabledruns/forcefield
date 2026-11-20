@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	"forcefield/internal/tools/filesystem"
 )
@@ -127,4 +128,55 @@ func HashTargetFile(workspaceRoot, relPath string) (string, error) {
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ValidateAdoptableTargetPaths validates and canonicalizes candidate target paths for dynamic adoption.
+//
+// Invariants enforced:
+// 1. Every path must pass CleanWorkspacePath (relative, no traversal, no drive/volume ID, no absolute path).
+// 2. Sensitive paths (e.g. .env, secret keys) are rejected with ErrSensitiveTargetPath.
+// 3. Traversal escaping workspace root is rejected.
+// 4. Paths are deduplicated, normalized, and sorted.
+// 5. If workspaceRoot is provided and non-empty:
+//    - Every path must reside beneath workspaceRoot without escaping symlinks (via openPathBeneath).
+//    - Directories, device files, and non-regular files are rejected.
+func ValidateAdoptableTargetPaths(candidates []string, workspaceRoot ...string) ([]string, error) {
+	if len(candidates) == 0 {
+		return []string{}, nil
+	}
+
+	canonical, err := CanonicalizeTargetFiles(candidates)
+	if err != nil {
+		return nil, fmt.Errorf("validating candidate target files: %w", err)
+	}
+
+	ws := ""
+	if len(workspaceRoot) > 0 {
+		ws = strings.TrimSpace(workspaceRoot[0])
+	}
+
+	for _, p := range canonical {
+		if filesystem.IsSensitivePath(p) {
+			return nil, fmt.Errorf("%w: %q", ErrSensitiveTargetPath, p)
+		}
+		if ws != "" {
+			f, err := openPathBeneath(ws, p)
+			if err != nil {
+				return nil, fmt.Errorf("validating candidate target %s beneath %s: %w", p, ws, err)
+			}
+			fi, statErr := f.Stat()
+			f.Close()
+			if statErr != nil {
+				return nil, fmt.Errorf("stat candidate target %s: %w", p, statErr)
+			}
+			if fi.IsDir() {
+				return nil, fmt.Errorf("candidate target %s is a directory, expected regular file", p)
+			}
+			if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("candidate target %s is not a regular file (mode: %s)", p, fi.Mode())
+			}
+		}
+	}
+
+	return canonical, nil
 }

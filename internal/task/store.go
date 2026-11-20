@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,13 +24,14 @@ const maxIDLen = 128
 // Sentinel errors returned by Task Store operations.
 var (
 	ErrTaskNotFound       = errors.New("task not found")
+	ErrTaskExists         = errors.New("task already exists")
 	ErrInvalidTaskID      = errors.New("invalid task id")
 	ErrUnsupportedVersion = errors.New("unsupported schema version")
 	ErrCorruptTask        = errors.New("corrupt task file")
 )
 
-// validID reports whether id is safe for use as a task identifier on disk.
-func validID(id string) bool {
+// ValidID reports whether id is safe for use as a task identifier on disk.
+func ValidID(id string) bool {
 	if id == "" || len(id) > maxIDLen {
 		return false
 	}
@@ -41,6 +43,11 @@ func validID(id string) bool {
 		return false
 	}
 	return true
+}
+
+// validID reports whether id is safe for use as a task identifier on disk.
+func validID(id string) bool {
+	return ValidID(id)
 }
 
 // Corruption describes a task file on disk that could not be read or parsed.
@@ -169,6 +176,45 @@ func replaceFile(src, dst string) error {
 		}
 	}
 	return err
+}
+
+// CreateTask persists a new task record, failing closed with ErrTaskExists if a
+// task with the same ID already exists on disk. It acquires the Tier 1 task data
+// lock to serialize concurrent creation attempts, checks for record existence under
+// the lock, and delegates to atomic persistence.
+func (s *Store) CreateTask(ctx context.Context, t *PersistentTask) error {
+	if t == nil {
+		return errors.New("cannot create nil task")
+	}
+	if !ValidID(t.ID) {
+		return fmt.Errorf("%w: %q", ErrInvalidTaskID, t.ID)
+	}
+	if err := t.Validate(); err != nil {
+		return fmt.Errorf("validate task %s before create: %w", t.ID, err)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	path, err := s.TaskPath(t.ID)
+	if err != nil {
+		return err
+	}
+
+	dataLock, err := s.AcquireLock(ctx, t.ID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return fmt.Errorf("acquiring data lock to create task %s: %w", t.ID, err)
+	}
+	defer dataLock.Release()
+
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%w: %s", ErrTaskExists, t.ID)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking task existence for %s: %w", t.ID, err)
+	}
+
+	return s.Save(t)
 }
 
 // Save persists a task atomically (temp file + sync + atomic rename).
@@ -301,6 +347,19 @@ func (s *Store) Load(id string) (*PersistentTask, error) {
 		// Steps in v1 have no Progress field and load with Progress == nil until initialized.
 		// All existing v1 task data is preserved.
 		t.Version = CurrentSchemaVersion
+	}
+
+	// Backward compatibility: If an existing task's step was created without declared targets
+	// and previously stalled on missing target declarations, enable DynamicTargets on load
+	// so that rearming and resuming allows it to adopt targets.
+	for i := range t.Steps {
+		st := &t.Steps[i]
+		if st.Intent == IntentImplementation && len(st.TargetFiles) == 0 && !st.DynamicTargets {
+			if (st.Progress != nil && strings.Contains(st.Progress.LastReason, "missing target declarations")) ||
+				(t.Status == TaskPending && len(t.Runs) == 0 && st.ID == "step-1" && st.Progress == nil) {
+				st.DynamicTargets = true
+			}
+		}
 	}
 
 	// Populate defaults for omitted collections so callers never receive nil slices.
@@ -729,8 +788,82 @@ func (s *Store) EvaluateAndRecordAssessment(
 		}
 	}
 
-	// Pure progress evaluation with target scoping
-	assessment := EvaluateTurnProgress(step.Intent, step.Progress.History, evalEvidence, step.TargetFiles)
+	// Dynamic Target Bootstrap:
+	// If the implementation step is awaiting target adoption (DynamicTargets == true and TargetFiles is empty):
+	var dynamicAdoptionErr error
+	if step.Intent == IntentImplementation && step.DynamicTargets && len(step.TargetFiles) == 0 {
+		if len(evalEvidence.FilesModified) > 0 {
+			candidatePaths := make([]string, 0, len(evalEvidence.FilesModified))
+			for p := range evalEvidence.FilesModified {
+				candidatePaths = append(candidatePaths, p)
+			}
+			sort.Strings(candidatePaths)
+
+			adoptedTargets, adoptErr := ValidateAdoptableTargetPaths(candidatePaths, ws)
+			if adoptErr != nil {
+				dynamicAdoptionErr = adoptErr
+			} else if len(adoptedTargets) > 0 {
+				step.TargetFiles = adoptedTargets
+				step.DynamicTargets = false
+			}
+		}
+	}
+
+	var assessment ProgressAssessment
+	hasNovelExploration := false
+	if dynamicAdoptionErr != nil {
+		assessment = ProgressAssessment{
+			Verdict: VerdictStalled,
+			Intent:  step.Intent,
+			Reason:  fmt.Sprintf("target adoption failed: %v", dynamicAdoptionErr),
+		}
+	} else if step.Intent == IntentImplementation && step.DynamicTargets && len(step.TargetFiles) == 0 {
+		// Awaiting target adoption, but no files were modified in this turn.
+		// Check whether this turn performed legitimate workspace exploration.
+		for _, f := range evalEvidence.FilesVisited {
+			clean := normalizePath(f)
+			if clean != "" && !step.Progress.History.VisitedFiles[clean] {
+				hasNovelExploration = true
+				break
+			}
+		}
+		if !hasNovelExploration {
+			for _, sym := range evalEvidence.SymbolsVisited {
+				s := strings.TrimSpace(sym)
+				if s != "" && !step.Progress.History.VisitedSymbols[s] {
+					hasNovelExploration = true
+					break
+				}
+			}
+		}
+		if !hasNovelExploration {
+			for _, disc := range evalEvidence.Discoveries {
+				d := strings.TrimSpace(disc)
+				if d != "" && !step.Progress.History.KnownDiscoveries[d] {
+					hasNovelExploration = true
+					break
+				}
+			}
+		}
+
+		if hasNovelExploration {
+			assessment = ProgressAssessment{
+				Verdict:          VerdictInconclusive,
+				Intent:           step.Intent,
+				Reason:           "workspace exploration in bootstrap mode; awaiting file modifications",
+				ResetStallStreak: true,
+			}
+		} else {
+			assessment = ProgressAssessment{
+				Verdict: VerdictStalled,
+				Intent:  step.Intent,
+				Reason:  "no novel files, symbols, or discoveries during workspace exploration in bootstrap mode",
+			}
+		}
+	} else {
+		// Pure progress evaluation with target scoping
+		assessment = EvaluateTurnProgress(step.Intent, step.Progress.History, evalEvidence, step.TargetFiles)
+	}
 	if invalidationAuditReason != "" {
 		if assessment.Reason != "" {
 			assessment.Reason = invalidationAuditReason + "; " + assessment.Reason
@@ -745,8 +878,13 @@ func (s *Store) EvaluateAndRecordAssessment(
 		return ProgressAssessment{}, nil, false, fmt.Errorf("recording assessment on step %s in task %s: %w", stepID, taskID, err)
 	}
 
+	if applied && hasNovelExploration && step.Intent == IntentImplementation && step.DynamicTargets && len(step.TargetFiles) == 0 {
+		step.Progress.StallStreak = 0
+		step.Progress.OscillationStreak = 0
+	}
+
 	// If authorized verification step succeeded, establish target file hashes before marking complete
-	if step.Intent == IntentVerification &&
+	if (step.Intent == IntentVerification || step.Intent == IntentImplementation) &&
 		authorizedVerification &&
 		evalEvidence.Verification.Executed &&
 		evalEvidence.Verification.HasExitCode &&
@@ -947,14 +1085,79 @@ func (s *Store) ReconcileAndStartRun(
 	return t, nil
 }
 
+// StartWorkerRun initializes a TaskRunRecord for a swarm worker under the protection of
+// a WorkerLease and the Tier 1 data lock.
+func (s *Store) StartWorkerRun(
+	ctx context.Context,
+	lease *WorkerLease,
+	sessionID, stepID string,
+) (*PersistentTask, error) {
+	if lease == nil || !lease.IsValid() {
+		return nil, errors.New("exclusive worker lease required to start worker run")
+	}
+	taskID := lease.TaskID()
+	runID := lease.WorkerID()
+
+	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("acquiring data lock to start worker run on %s: %w", taskID, err)
+	}
+	defer dataLock.Release()
+
+	t, err := s.Load(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("loading task %s to start worker run: %w", taskID, err)
+	}
+
+	if t.Status == TaskComplete || t.Status == TaskFailed || t.Status == TaskCancelled {
+		return nil, fmt.Errorf("%w: cannot start worker run on task %s with status %q", ErrTerminalTask, taskID, t.Status)
+	}
+
+	if t.Budget.MaxRuns > 0 && t.Usage.TotalRuns >= t.Budget.MaxRuns {
+		return nil, fmt.Errorf("%w: current %d >= max %d", ErrRunBudgetExhausted, t.Usage.TotalRuns, t.Budget.MaxRuns)
+	}
+
+	now := time.Now()
+
+	found := false
+	for i := range t.Runs {
+		if t.Runs[i].RunID == runID && t.Runs[i].CompletedAt.IsZero() {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		startStep := stepID
+		if startStep == "" {
+			startStep = lease.StepID()
+		}
+		newRunRecord := TaskRunRecord{
+			RunID:       runID,
+			SessionID:   sessionID,
+			StartedAt:   now,
+			StartStepID: startStep,
+		}
+		t.Runs = append(t.Runs, newRunRecord)
+		t.Usage.TotalRuns++
+		t.UpdatedAt = now
+
+		if err := s.Save(t); err != nil {
+			return nil, fmt.Errorf("saving task %s after worker run start: %w", taskID, err)
+		}
+	}
+
+	return t, nil
+}
+
 // FinishRun settles the active TaskRunRecord and clears ActiveRunID in PersistentTask
 // under the Tier 1 data lock.
 //
-// Invariant: Does NOT release the ExecutionLease; the caller must retain the lease
+// Invariant: Does NOT release the lease; the caller must retain the lease
 // until all runner execution and task state access have completely terminated.
 func (s *Store) FinishRun(
 	ctx context.Context,
-	lease *ExecutionLease,
+	lease Lease,
 	outcome RunOutcome,
 	exitCode int,
 	summary string,
@@ -964,6 +1167,7 @@ func (s *Store) FinishRun(
 	}
 	taskID := lease.TaskID()
 	runID := lease.RunID()
+	_, isWorker := lease.(*WorkerLease)
 
 	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
 	if err != nil {
@@ -979,7 +1183,7 @@ func (s *Store) FinishRun(
 	now := time.Now()
 
 	// Settle dangling active reservation if any was left un-reconciled
-	if t.ActiveReservation != nil && !t.ActiveReservation.Reconciled {
+	if t.ActiveReservation != nil && !t.ActiveReservation.Reconciled && t.ActiveReservation.RunID == runID {
 		t.Usage.UnknownTokens = true
 		t.Usage.UnmeteredIterations++
 		for i := range t.Runs {
@@ -1006,6 +1210,9 @@ func (s *Store) FinishRun(
 					t.Runs[i].Summary = summary
 				}
 				t.Runs[i].EndStepID = t.ActiveStepID
+				if isWorker {
+					t.Runs[i].EndStepID = lease.(*WorkerLease).StepID()
+				}
 			} else if t.Runs[i].ExitCode == ExitPaused {
 				// Authoritative pause outcome established first (e.g. by PauseTask):
 				// preserve ExitPaused and do not overwrite with generic cancellation.
@@ -1021,6 +1228,10 @@ func (s *Store) FinishRun(
 		}
 	}
 	if !found {
+		endStep := t.ActiveStepID
+		if isWorker {
+			endStep = lease.(*WorkerLease).StepID()
+		}
 		t.Runs = append(t.Runs, TaskRunRecord{
 			RunID:       runID,
 			StartedAt:   now,
@@ -1028,7 +1239,7 @@ func (s *Store) FinishRun(
 			Outcome:     outcome,
 			ExitCode:    exitCode,
 			Summary:     summary,
-			EndStepID:   t.ActiveStepID,
+			EndStepID:   endStep,
 		})
 	}
 
@@ -1037,29 +1248,33 @@ func (s *Store) FinishRun(
 	}
 	t.UpdatedAt = now
 
-	switch outcome {
-	case RunCompleted:
-		if len(t.Steps) > 0 {
-			if complete, incomplete := IsDAGComplete(t.Steps); !complete {
-				return nil, fmt.Errorf("%w: steps %v are not complete", ErrIncompletePlanCompletion, incomplete)
+	// Only single-agent runs transition t.Status at run completion.
+	// In swarm mode, the Swarm Orchestrator owns project lifecycle transitions.
+	if !isWorker {
+		switch outcome {
+		case RunCompleted:
+			if len(t.Steps) > 0 {
+				if complete, incomplete := IsDAGComplete(t.Steps); !complete {
+					return nil, fmt.Errorf("%w: steps %v are not complete", ErrIncompletePlanCompletion, incomplete)
+				}
 			}
-		}
-		t.Status = TaskComplete
-	case RunYieldedBudget, RunYieldedStalled:
-		t.Status = TaskPaused
-	case RunInterrupted:
-		t.Status = TaskPaused
-	case RunFailed:
-		t.Status = TaskFailed
-	case RunNeedsHuman:
-		t.Status = TaskBlocked
-		stepID := t.ActiveStepID
-		if stepID == "" && len(t.Runs) > 0 {
-			stepID = t.Runs[len(t.Runs)-1].StartStepID
-		}
-		if stepID != "" {
-			if st := t.FindStep(stepID); st != nil && (st.Status == StepRunning || st.Status == StepReady) {
-				st.Status = StepBlocked
+			t.Status = TaskComplete
+		case RunYieldedBudget, RunYieldedStalled:
+			t.Status = TaskPaused
+		case RunInterrupted:
+			t.Status = TaskPaused
+		case RunFailed:
+			t.Status = TaskFailed
+		case RunNeedsHuman:
+			t.Status = TaskBlocked
+			stepID := t.ActiveStepID
+			if stepID == "" && len(t.Runs) > 0 {
+				stepID = t.Runs[len(t.Runs)-1].StartStepID
+			}
+			if stepID != "" {
+				if st := t.FindStep(stepID); st != nil && (st.Status == StepRunning || st.Status == StepReady) {
+					st.Status = StepBlocked
+				}
 			}
 		}
 	}
@@ -1088,12 +1303,13 @@ func (s *Store) FinishRun(
 //    persisted state before committing.
 // 3. Unknown-Token Policy: If MaxTokens > 0 and Usage.UnknownTokens is true, immediately rejects
 //    with ErrUnknownTokenUsageUnderBudget to prevent unverified model execution.
-func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease *ExecutionLease) (ReservationResult, error) {
+func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (ReservationResult, error) {
 	if lease == nil || !lease.IsValid() {
 		return ReservationResult{}, errors.New("valid execution lease required to reserve turn iteration")
 	}
 	taskID := lease.TaskID()
 	runID := lease.RunID()
+	_, isWorker := lease.(*WorkerLease)
 
 	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
 	if err != nil {
@@ -1139,14 +1355,21 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease *ExecutionLe
 		return ReservationResult{}, err
 	}
 
-	// 4. Settle dangling prior reservation if any was left un-reconciled from another run
+	// 4. Settle dangling prior reservation if any was left un-reconciled
 	if t.ActiveReservation != nil && !t.ActiveReservation.Reconciled {
-		t.Usage.UnknownTokens = true
-		t.Usage.UnmeteredIterations++
-		for i := range t.Runs {
-			if t.Runs[i].RunID == t.ActiveReservation.RunID {
-				t.Runs[i].TokensUnknown = true
-				break
+		if t.ActiveReservation.RunID == runID {
+			t.Usage.UnknownTokens = true
+			t.Usage.UnmeteredIterations++
+			run.TokensUnknown = true
+		} else if !isWorker {
+			// In single-agent mode (ExecutionLease), an un-reconciled reservation from any other run is dangling/crashed
+			t.Usage.UnknownTokens = true
+			t.Usage.UnmeteredIterations++
+			for i := range t.Runs {
+				if t.Runs[i].RunID == t.ActiveReservation.RunID {
+					t.Runs[i].TokensUnknown = true
+					break
+				}
 			}
 		}
 	}
@@ -1157,12 +1380,14 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease *ExecutionLe
 	t.Usage.TotalIterations++
 
 	turnID := fmt.Sprintf("%s:turn:%d", runID, nextTurnIndex)
-	t.ActiveReservation = &TurnReservation{
-		TurnID:     turnID,
-		RunID:      runID,
-		TurnIndex:  nextTurnIndex,
-		ReservedAt: time.Now(),
-		Reconciled: false,
+	if !isWorker || t.ActiveReservation == nil || t.ActiveReservation.RunID == runID {
+		t.ActiveReservation = &TurnReservation{
+			TurnID:     turnID,
+			RunID:      runID,
+			TurnIndex:  nextTurnIndex,
+			ReservedAt: time.Now(),
+			Reconciled: false,
+		}
 	}
 	t.UpdatedAt = time.Now()
 
@@ -1188,7 +1413,7 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease *ExecutionLe
 // 3. Clears ActiveReservation: Transitions the turn reservation out of pending status.
 func (s *Store) ReconcileTurnUsage(
 	ctx context.Context,
-	lease *ExecutionLease,
+	lease Lease,
 	turnIndex int,
 	promptTokens, completionTokens int64,
 	duration time.Duration,
@@ -1263,7 +1488,7 @@ func (s *Store) ReconcileTurnUsage(
 // A permanent audit record is appended to t.UnknownTokenAudits under the Tier 1 data lock.
 func (s *Store) AcknowledgeUnknownTokens(
 	ctx context.Context,
-	lease *ExecutionLease,
+	lease Lease,
 	operator, reason string,
 ) (*PersistentTask, error) {
 	if lease == nil || !lease.IsValid() {
@@ -1329,7 +1554,7 @@ func (s *Store) AcknowledgeUnknownTokens(
 // 10. History Preservation: Preserves all historical TaskRunRecords and token usage intact.
 func (s *Store) RearmStepProgress(
 	ctx context.Context,
-	lease *ExecutionLease,
+	lease Lease,
 	stepID, operator, reason string,
 ) (*PersistentTask, error) {
 	if lease == nil || !lease.IsValid() {
@@ -1860,17 +2085,17 @@ func (s *Store) CancelTask(ctx context.Context, taskID, reason string) error {
 }
 
 // ReserveNextTaskTurnIteration reserves the next turn using DefaultStore.
-func ReserveNextTaskTurnIteration(ctx context.Context, lease *ExecutionLease) (ReservationResult, error) {
+func ReserveNextTaskTurnIteration(ctx context.Context, lease Lease) (ReservationResult, error) {
 	return DefaultStore().ReserveNextTurnIteration(ctx, lease)
 }
 
 // ReconcileTaskTurnUsage reconciles turn usage using DefaultStore.
-func ReconcileTaskTurnUsage(ctx context.Context, lease *ExecutionLease, turnIndex int, promptTokens, completionTokens int64, duration time.Duration, hasAmbiguousAttempts bool) (*PersistentTask, error) {
+func ReconcileTaskTurnUsage(ctx context.Context, lease Lease, turnIndex int, promptTokens, completionTokens int64, duration time.Duration, hasAmbiguousAttempts bool) (*PersistentTask, error) {
 	return DefaultStore().ReconcileTurnUsage(ctx, lease, turnIndex, promptTokens, completionTokens, duration, hasAmbiguousAttempts)
 }
 
 // AcknowledgeTaskUnknownTokens records operator acknowledgement using DefaultStore.
-func AcknowledgeTaskUnknownTokens(ctx context.Context, lease *ExecutionLease, operator, reason string) (*PersistentTask, error) {
+func AcknowledgeTaskUnknownTokens(ctx context.Context, lease Lease, operator, reason string) (*PersistentTask, error) {
 	return DefaultStore().AcknowledgeUnknownTokens(ctx, lease, operator, reason)
 }
 
@@ -1885,7 +2110,7 @@ func StartTaskRun(ctx context.Context, taskID, newRunID string, opts LockOptions
 }
 
 // FinishTaskRun finishes a run and settles task state using the DefaultStore.
-func FinishTaskRun(ctx context.Context, lease *ExecutionLease, outcome RunOutcome, exitCode int, summary string) (*PersistentTask, error) {
+func FinishTaskRun(ctx context.Context, lease Lease, outcome RunOutcome, exitCode int, summary string) (*PersistentTask, error) {
 	return DefaultStore().FinishRun(ctx, lease, outcome, exitCode, summary)
 }
 

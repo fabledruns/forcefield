@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -299,6 +300,14 @@ func TryAcquireTaskLock(taskID string) (*TaskLock, error) {
 // Execution Run Lease (Tier 2 Execution Lock)
 // -------------------------------------------------------------------------
 
+// Lease is an interface implemented by both single-task ExecutionLease (Tier 2)
+// and swarm WorkerLease (Tier 3).
+type Lease interface {
+	TaskID() string
+	RunID() string
+	IsValid() bool
+}
+
 // ExecutionLease represents exclusive execution ownership of a task run.
 // It holds an OS-level advisory lock on <task-id>.run.lock for the duration of a run.
 type ExecutionLease struct {
@@ -501,4 +510,229 @@ func AcquireTaskExecutionLease(ctx context.Context, taskID, runID string, opts L
 // TryAcquireTaskExecutionLease attempts a non-blocking execution lease acquisition using the DefaultStore.
 func TryAcquireTaskExecutionLease(taskID, runID string) (*ExecutionLease, error) {
 	return DefaultStore().TryAcquireExecutionLease(taskID, runID)
+}
+
+// -------------------------------------------------------------------------
+// Step Worker Execution Lease (Tier 3 Lock)
+// -------------------------------------------------------------------------
+
+// WorkerLease represents exclusive execution ownership of an individual plan step by a worker.
+// It holds an OS-level advisory lock on <task-id>.<step-id>.worker.lock for the duration of step execution.
+type WorkerLease struct {
+	mu       sync.Mutex
+	taskID   string
+	stepID   string
+	workerID string
+	file     *os.File
+	path     string
+	diag     LockDiagnostic
+	released bool
+}
+
+// TaskID returns the locked task identifier.
+func (l *WorkerLease) TaskID() string {
+	return l.taskID
+}
+
+// StepID returns the step identifier owning the lease.
+func (l *WorkerLease) StepID() string {
+	return l.stepID
+}
+
+// WorkerID returns the worker identifier owning the lease.
+func (l *WorkerLease) WorkerID() string {
+	return l.workerID
+}
+
+// RunID returns the worker identifier as the run identifier for step execution.
+func (l *WorkerLease) RunID() string {
+	return l.workerID
+}
+
+// Path returns the path of the worker lock file on disk.
+func (l *WorkerLease) Path() string {
+	return l.path
+}
+
+// Diagnostic returns the diagnostic information written upon lease acquisition.
+func (l *WorkerLease) Diagnostic() LockDiagnostic {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.diag
+}
+
+// IsValid reports whether the worker lease is still active and unreleased.
+func (l *WorkerLease) IsValid() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.released && l.file != nil
+}
+
+// Release unlocks the worker lease file descriptor and closes it.
+func (l *WorkerLease) Release() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released {
+		return nil
+	}
+	l.released = true
+
+	var unlockErr error
+	if l.file != nil {
+		_ = l.file.Truncate(0)
+		_ = l.file.Sync()
+
+		unlockErr = osUnlock(l.file)
+		closeErr := l.file.Close()
+		l.file = nil
+		if unlockErr == nil {
+			unlockErr = closeErr
+		}
+	}
+	return unlockErr
+}
+
+// WorkerLockPath returns the path to the worker lock file for a given task and step.
+func (s *Store) WorkerLockPath(taskID, stepID string) (string, error) {
+	if !validID(taskID) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	cleanStep := strings.TrimSpace(stepID)
+	if cleanStep == "" || strings.ContainsAny(cleanStep, `/\..`) {
+		return "", fmt.Errorf("invalid step id for worker lock: %q", stepID)
+	}
+	return filepath.Join(s.dir, fmt.Sprintf("%s.%s.worker.lock", taskID, cleanStep)), nil
+}
+
+// tryAcquireWorkerLeaseOnce performs a single non-blocking worker lease acquisition attempt.
+func (s *Store) tryAcquireWorkerLeaseOnce(taskID, stepID, workerID string) (*WorkerLease, error) {
+	if !validID(taskID) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	if strings.TrimSpace(stepID) == "" {
+		return nil, errors.New("empty step id for worker lease")
+	}
+	if strings.TrimSpace(workerID) == "" {
+		return nil, errors.New("empty worker id for worker lease")
+	}
+
+	if err := ensureDir(s.dir); err != nil {
+		return nil, err
+	}
+
+	lockPath, err := s.WorkerLockPath(taskID, stepID)
+	if err != nil {
+		return nil, err
+	}
+
+	for attempt := 0; attempt < maxUnlinkRetries; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("open worker lease file %s: %w", lockPath, err)
+		}
+		if err := disableHandleInheritance(f); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("disable handle inheritance on %s: %w", lockPath, err)
+		}
+
+		if err := osLock(f, lockPath, true, true); err != nil {
+			_ = f.Close()
+			if errors.Is(err, ErrLockFileUnlinked) {
+				continue
+			}
+			return nil, err
+		}
+
+		diag := LockDiagnostic{
+			PID:        os.Getpid(),
+			Hostname:   currentHostname(),
+			AcquiredAt: time.Now(),
+			RunID:      workerID,
+		}
+
+		_ = writeDiagnostic(f, diag)
+
+		return &WorkerLease{
+			taskID:   taskID,
+			stepID:   stepID,
+			workerID: workerID,
+			file:     f,
+			path:     lockPath,
+			diag:     diag,
+		}, nil
+	}
+
+	return nil, fmt.Errorf("%w: path %s was concurrently replaced %d times",
+		ErrLockFileUnlinked, lockPath, maxUnlinkRetries)
+}
+
+// AcquireWorkerLease acquires an exclusive step worker lease on taskID and stepID.
+func (s *Store) AcquireWorkerLease(ctx context.Context, taskID, stepID, workerID string, opts LockOptions) (*WorkerLease, error) {
+	if !validID(taskID) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
+	}
+	if strings.TrimSpace(stepID) == "" {
+		return nil, errors.New("empty step id for worker lease")
+	}
+	if strings.TrimSpace(workerID) == "" {
+		return nil, errors.New("empty worker id for worker lease")
+	}
+
+	if opts.Timeout <= 0 {
+		lease, err := s.tryAcquireWorkerLeaseOnce(taskID, stepID, workerID)
+		if err != nil {
+			if errors.Is(err, ErrLockContended) {
+				path, _ := s.WorkerLockPath(taskID, stepID)
+				diag := readDiagnostic(path)
+				return nil, &TaskLockError{TaskID: fmt.Sprintf("%s/%s", taskID, stepID), Diagnostic: diag, Err: ErrExecutionLeaseHeld}
+			}
+			return nil, err
+		}
+		return lease, nil
+	}
+
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 50 * time.Millisecond
+	}
+
+	deadline := time.Now().Add(opts.Timeout)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			path, _ := s.WorkerLockPath(taskID, stepID)
+			diag := readDiagnostic(path)
+			return nil, &TaskLockError{TaskID: fmt.Sprintf("%s/%s", taskID, stepID), Diagnostic: diag, Err: err}
+		}
+
+		lease, err := s.tryAcquireWorkerLeaseOnce(taskID, stepID, workerID)
+		if err == nil {
+			return lease, nil
+		}
+		if !errors.Is(err, ErrLockContended) {
+			return nil, err
+		}
+
+		if time.Now().After(deadline) {
+			path, _ := s.WorkerLockPath(taskID, stepID)
+			diag := readDiagnostic(path)
+			return nil, &TaskLockError{TaskID: fmt.Sprintf("%s/%s", taskID, stepID), Diagnostic: diag, Err: ErrLeaseTimeout}
+		}
+
+		select {
+		case <-ctx.Done():
+			path, _ := s.WorkerLockPath(taskID, stepID)
+			diag := readDiagnostic(path)
+			return nil, &TaskLockError{TaskID: fmt.Sprintf("%s/%s", taskID, stepID), Diagnostic: diag, Err: ctx.Err()}
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// TryAcquireWorkerLease attempts a non-blocking worker lease acquisition.
+func (s *Store) TryAcquireWorkerLease(taskID, stepID, workerID string) (*WorkerLease, error) {
+	return s.AcquireWorkerLease(context.Background(), taskID, stepID, workerID, LockOptions{Timeout: 0})
 }

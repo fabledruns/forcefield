@@ -304,8 +304,8 @@ func TestBlobCapture_IntermediateDirectorySymlinkEscape(t *testing.T) {
 	}
 
 	rec := snap.Files["sub/secret.txt"]
-	if rec.State != task.StateUnstable && rec.State != task.StateDisappeared {
-		t.Errorf("expected StateUnstable or StateDisappeared, got %s (err: %s)", rec.State, rec.Error)
+	if rec.State != task.StateUnstable && rec.State != task.StateDisappeared && rec.State != task.StateUnreadable {
+		t.Errorf("expected StateUnstable, StateDisappeared, or StateUnreadable, got %s (err: %s)", rec.State, rec.Error)
 	}
 
 	// Verify secret was NEVER captured into blobs

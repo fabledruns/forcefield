@@ -479,8 +479,13 @@ type PlanStep struct {
 	Dependencies  []string        `json:"dependencies,omitempty"`
 	Status        StepStatus      `json:"status"`
 	AssignedRun   string          `json:"assigned_run,omitempty"`
-	TargetFiles   []string        `json:"target_files,omitempty"`
-	ModifiedFiles []string        `json:"modified_files,omitempty"`
+	AssignedAgent string          `json:"assigned_agent,omitempty"`
+	AssignedWorker string         `json:"assigned_worker,omitempty"`
+	RetryCount    int             `json:"retry_count,omitempty"`
+	MaxRetries    int             `json:"max_retries,omitempty"`
+	TargetFiles    []string        `json:"target_files,omitempty"`
+	DynamicTargets bool            `json:"dynamic_targets,omitempty"`
+	ModifiedFiles  []string        `json:"modified_files,omitempty"`
 	Evidence      StepEvidence    `json:"evidence,omitempty"`
 	Checkpoint    *StepCheckpoint `json:"checkpoint,omitempty"`
 	Progress      *StepProgress   `json:"progress,omitempty"`
@@ -910,6 +915,10 @@ func (s *PlanStep) RecordAssessment(
 		s.Progress.OscillationStreak++
 		s.Progress.CumulativeStalls++
 	case VerdictInconclusive:
+		if assessment.ResetStallStreak {
+			s.Progress.StallStreak = 0
+			s.Progress.OscillationStreak = 0
+		}
 		// Neither streak nor cumulative stalls change
 	}
 
