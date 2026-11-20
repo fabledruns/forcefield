@@ -61,6 +61,84 @@ func (e *EvidenceExtractor) normalizeWorkspacePath(path string) string {
 	return clean
 }
 
+// normalizeWorkspaceDirPath converts a directory path to a clean, canonical workspace-relative
+// representation where the workspace root is represented consistently as ".".
+func (e *EvidenceExtractor) normalizeWorkspaceDirPath(path string) string {
+	raw := strings.TrimSpace(path)
+	if raw == "" || raw == "." || raw == "/" {
+		return "."
+	}
+	raw = strings.ReplaceAll(raw, "\\", "/")
+
+	if e.workspaceDir != "" {
+		wsSlash := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(e.workspaceDir, "\\", "/")))
+		rawClean := filepath.ToSlash(filepath.Clean(raw))
+		if strings.EqualFold(rawClean, wsSlash) {
+			return "."
+		}
+		if strings.HasPrefix(strings.ToLower(rawClean), strings.ToLower(wsSlash)+"/") {
+			raw = strings.TrimPrefix(rawClean[len(wsSlash):], "/")
+		} else if filepath.IsAbs(raw) {
+			return ""
+		}
+	} else if filepath.IsAbs(raw) {
+		return ""
+	}
+
+	clean := filepath.ToSlash(filepath.Clean(raw))
+	clean = strings.TrimPrefix(clean, "./")
+	clean = strings.TrimSuffix(clean, "/")
+	if clean == "" || clean == "." || clean == "/" {
+		return "."
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}
+
+// validateDiscoveryAgainstObservations validates a model-authored discovery string from
+// update_task_state against independently recorded tool observations from this turn (e.g.
+// an observed path visited or modified, a discovered symbol/match, or an executed verification command).
+// Returns the trimmed discovery and true if grounded, or empty and false if unverified.
+func validateDiscoveryAgainstObservations(
+	discovery string,
+	visitedPaths map[string]struct{},
+	modifiedPaths map[string]string,
+	symbols map[string]struct{},
+	verification task.VerificationExecution,
+) (string, bool) {
+	d := strings.TrimSpace(discovery)
+	if d == "" {
+		return "", false
+	}
+	dLower := strings.ToLower(d)
+	for p := range visitedPaths {
+		if p != "." && strings.Contains(dLower, strings.ToLower(p)) {
+			return d, true
+		}
+	}
+	for p := range modifiedPaths {
+		if strings.Contains(dLower, strings.ToLower(p)) {
+			return d, true
+		}
+	}
+	for s := range symbols {
+		// If symbol is path:line, check if discovery mentions the path or symbol
+		symPart := s
+		if colonIdx := strings.Index(s, ":"); colonIdx != -1 {
+			symPart = s[:colonIdx]
+		}
+		if symPart != "." && strings.Contains(dLower, strings.ToLower(symPart)) {
+			return d, true
+		}
+	}
+	if verification.Executed && verification.Command != "" && strings.Contains(dLower, strings.ToLower(verification.Command)) {
+		return d, true
+	}
+	return "", false
+}
+
 // resolveWorkspacePath returns the absolute path within the workspace for disk lookups.
 func (e *EvidenceExtractor) resolveWorkspacePath(relPath string) string {
 	if filepath.IsAbs(relPath) {
@@ -269,6 +347,9 @@ func (e *EvidenceExtractor) ExtractTurnEvidence(
 ) task.TurnEvidence {
 	visitedMap := make(map[string]struct{})
 	modifiedMap := make(map[string]string)
+	symbolsMap := make(map[string]struct{})
+	discoveriesMap := make(map[string]struct{})
+	var pendingDiscoveries []string
 	var syntaxVal task.SyntaxValidation
 	var verification task.VerificationExecution
 	var testSummary *task.TestExecutionSummary
@@ -292,12 +373,74 @@ func (e *EvidenceExtractor) ExtractTurnEvidence(
 		}
 
 		switch call.Name {
+		case "list_files":
+			if res.Success && !res.IsError {
+				path, _ := call.Arguments["path"].(string)
+				dir := e.normalizeWorkspaceDirPath(path)
+				if dir != "" && !filesystem.IsSensitivePath(dir) {
+					visitedMap[dir] = struct{}{}
+				}
+			}
+
 		case "read_file":
 			if res.Success && !res.IsError {
 				if path, ok := call.Arguments["path"].(string); ok {
 					clean := e.normalizeWorkspacePath(path)
 					if clean != "" {
 						visitedMap[clean] = struct{}{}
+					}
+				}
+			}
+
+		case "search_code":
+			if res.Success && !res.IsError {
+				content := res.Content
+				if strings.Contains(content, "no matches for ") || strings.TrimSpace(content) == "" {
+					continue
+				}
+				for _, line := range strings.Split(content, "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" || strings.HasPrefix(line, "[") {
+						continue
+					}
+					// Parse match row formats:
+					// path:line:col: text
+					// path:line: text
+					// or path alone
+					parts := strings.SplitN(line, ":", 4)
+					if len(parts) >= 3 {
+						filePath := parts[0]
+						lineNum := parts[1]
+						if _, err := strconv.Atoi(lineNum); err == nil {
+							cleanPath := e.normalizeWorkspacePath(filePath)
+							if cleanPath != "" && !filesystem.IsSensitivePath(cleanPath) {
+								// Record structured match occurrence (path:line) as symbol evidence.
+								// Note: search_code does not mark files as visited in visitedMap;
+								// actual file visits occur when read_file is invoked on the match,
+								// preserving novel exploration when inspecting search results.
+								symbolsMap[fmt.Sprintf("%s:%s", cleanPath, lineNum)] = struct{}{}
+							}
+						}
+					} else {
+						cleanPath := e.normalizeWorkspacePath(line)
+						if cleanPath != "" && !filesystem.IsSensitivePath(cleanPath) {
+							symbolsMap[cleanPath] = struct{}{}
+						}
+					}
+				}
+			}
+
+		case "update_task_state":
+			// update_task_state receives model-authored text. Under Babbage trust rules,
+			// model-authored discovery strings are never automatically trusted as verified evidence.
+			// Only discoveries validated against independently recorded tool observations (e.g. an
+			// observed path visited or modified by another verified tool call in the same turn) may
+			// be counted. Unverified discovery claims from update_task_state are discarded.
+			if res.Success && !res.IsError {
+				if dRaw, ok := call.Arguments["discovery"].(string); ok {
+					d := strings.TrimSpace(dRaw)
+					if d != "" {
+						pendingDiscoveries = append(pendingDiscoveries, d)
 					}
 				}
 			}
@@ -377,6 +520,13 @@ func (e *EvidenceExtractor) ExtractTurnEvidence(
 		}
 	}
 
+	// Validate pending discoveries against independently verified observations from this turn
+	for _, d := range pendingDiscoveries {
+		if validated, ok := validateDiscoveryAgainstObservations(d, visitedMap, modifiedMap, symbolsMap, verification); ok {
+			discoveriesMap[validated] = struct{}{}
+		}
+	}
+
 	// Sort visited files for deterministic ordering
 	visitedFiles := make([]string, 0, len(visitedMap))
 	for p := range visitedMap {
@@ -384,14 +534,26 @@ func (e *EvidenceExtractor) ExtractTurnEvidence(
 	}
 	sort.Strings(visitedFiles)
 
+	symbolsVisited := make([]string, 0, len(symbolsMap))
+	for s := range symbolsMap {
+		symbolsVisited = append(symbolsVisited, s)
+	}
+	sort.Strings(symbolsVisited)
+
+	discoveries := make([]string, 0, len(discoveriesMap))
+	for d := range discoveriesMap {
+		discoveries = append(discoveries, d)
+	}
+	sort.Strings(discoveries)
+
 	return task.TurnEvidence{
-		FilesVisited:  visitedFiles,
-		FilesModified: modifiedMap,
-		Verification:  verification,
-		Tests:         testSummary,
-		Syntax:        syntaxVal,
-		// Discoveries and SymbolsVisited intentionally left empty/unknown
-		// as no runtime tool currently provides structured, trustworthy observations.
+		FilesVisited:   visitedFiles,
+		FilesModified:  modifiedMap,
+		Discoveries:    discoveries,
+		SymbolsVisited: symbolsVisited,
+		Verification:   verification,
+		Tests:          testSummary,
+		Syntax:         syntaxVal,
 	}
 }
 
