@@ -159,7 +159,7 @@ func unescapeMountPoint(s string) string {
 			s[i+1] >= '0' && s[i+1] <= '7' &&
 			s[i+2] >= '0' && s[i+2] <= '7' &&
 			s[i+3] >= '0' && s[i+3] <= '7' {
-			val := (s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3]-'0')
+			val := (s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0')
 			buf.WriteByte(val)
 			i += 3
 		} else {

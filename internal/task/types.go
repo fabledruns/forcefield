@@ -472,25 +472,25 @@ type StepEvidence struct {
 
 // PlanStep represents a single node in the task execution DAG.
 type PlanStep struct {
-	ID            string          `json:"id"`
-	Title         string          `json:"title"`
-	Description   string          `json:"description,omitempty"`
-	Intent        StepIntent      `json:"intent"`
-	Dependencies  []string        `json:"dependencies,omitempty"`
-	Status        StepStatus      `json:"status"`
-	AssignedRun   string          `json:"assigned_run,omitempty"`
-	AssignedAgent string          `json:"assigned_agent,omitempty"`
-	AssignedWorker string         `json:"assigned_worker,omitempty"`
-	RetryCount    int             `json:"retry_count,omitempty"`
-	MaxRetries    int             `json:"max_retries,omitempty"`
+	ID             string          `json:"id"`
+	Title          string          `json:"title"`
+	Description    string          `json:"description,omitempty"`
+	Intent         StepIntent      `json:"intent"`
+	Dependencies   []string        `json:"dependencies,omitempty"`
+	Status         StepStatus      `json:"status"`
+	AssignedRun    string          `json:"assigned_run,omitempty"`
+	AssignedAgent  string          `json:"assigned_agent,omitempty"`
+	AssignedWorker string          `json:"assigned_worker,omitempty"`
+	RetryCount     int             `json:"retry_count,omitempty"`
+	MaxRetries     int             `json:"max_retries,omitempty"`
 	TargetFiles    []string        `json:"target_files,omitempty"`
 	DynamicTargets bool            `json:"dynamic_targets,omitempty"`
 	ModifiedFiles  []string        `json:"modified_files,omitempty"`
-	Evidence      StepEvidence    `json:"evidence,omitempty"`
-	Checkpoint    *StepCheckpoint `json:"checkpoint,omitempty"`
-	Progress      *StepProgress   `json:"progress,omitempty"`
-	TaintReason   string          `json:"taint_reason,omitempty"`
-	Error         string          `json:"error,omitempty"`
+	Evidence       StepEvidence    `json:"evidence,omitempty"`
+	Checkpoint     *StepCheckpoint `json:"checkpoint,omitempty"`
+	Progress       *StepProgress   `json:"progress,omitempty"`
+	TaintReason    string          `json:"taint_reason,omitempty"`
+	Error          string          `json:"error,omitempty"`
 }
 
 // PersistentTask is the root state persisted in .forcefield/tasks/<task-id>.json.

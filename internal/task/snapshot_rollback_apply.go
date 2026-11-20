@@ -64,10 +64,11 @@ type ApplyWorkspaceOptions struct {
 // 3. Verifies all required backup and staged payload blobs before mutating the workspace.
 // 4. Transitions journal state to JournalStateApplyingWorkspace and persists it.
 // 5. Applies operations in deterministic alphabetical path order:
-//    - OpRestoreFile:   Atomic replace with staged payload, verified against PreRollbackSHA.
-//    - OpRecreateFile:  Atomic no-replace recreation, fails if destination already exists.
-//    - OpQuarantineFile: Atomic move no-replace to quarantined/, preserves verified backup.
-//    - OpNoop:          Zero workspace mutation, verifies snapshot baseline.
+//   - OpRestoreFile:   Atomic replace with staged payload, verified against PreRollbackSHA.
+//   - OpRecreateFile:  Atomic no-replace recreation, fails if destination already exists.
+//   - OpQuarantineFile: Atomic move no-replace to quarantined/, preserves verified backup.
+//   - OpNoop:          Zero workspace mutation, verifies snapshot baseline.
+//
 // 6. Applies operation-specific preconditions immediately before mutation.
 // 7. Uses approved atomic replacement (replaceFile) and no-replace (AtomicMoveNoReplace) primitives.
 // 8. Dual post-verification: validates physical SHA-256 and file mode.

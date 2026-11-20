@@ -64,7 +64,7 @@ var (
 	swarmCreateVerify      string
 	swarmCreateMaxTurns    int
 
-	swarmRunMaxTurns int
+	swarmRunMaxTurns    int
 	swarmResumeMaxTurns int
 	swarmIntegrationRun bool
 )
@@ -221,8 +221,8 @@ and progress evaluation until complete, paused, or blocked.`,
 var swarmResumeCmd = &cobra.Command{
 	Use:   "resume <project-id>",
 	Short: "Resume execution of a paused or yielding swarm project",
-	Long: `Resume a paused, interrupted, or yielded swarm project with a fresh orchestrator lease.`,
-	Args: cobra.ExactArgs(1),
+	Long:  `Resume a paused, interrupted, or yielded swarm project with a fresh orchestrator lease.`,
+	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		projectID := args[0]
 		store, err := swarmStoreResolver()

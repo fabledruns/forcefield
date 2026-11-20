@@ -54,13 +54,13 @@ func (m *mockEnduranceShellJobTool) Execute(_ context.Context, args map[string]a
 
 // TestRuntime_Endurance_MultiTurnMultiRunLifecycle exercises an end-to-end multi-turn,
 // multi-run lifecycle:
-// 1. Task starts in Pending with an implementation step in dynamic target bootstrap mode.
-// 2. Run 1 explores the workspace, writes the implementation file, dynamically adopts targets,
-//    starts a background job, and polls it 4 consecutive times (exercising repeatedRunningJobPollLimit).
-// 3. Run 1 hits the run turn budget (MaxTurnsPerRun: 7) and yields cleanly with RunYieldedBudget (exit 6).
-// 4. Run 2 resumes the task with a fresh execution lease, polls the background job, executes
-//    authorized verification (go test), achieves StepComplete, finishes conversing, advances DAG,
-//    and achieves terminal TaskComplete with ExitOK (exit 0).
+//  1. Task starts in Pending with an implementation step in dynamic target bootstrap mode.
+//  2. Run 1 explores the workspace, writes the implementation file, dynamically adopts targets,
+//     starts a background job, and polls it 4 consecutive times (exercising repeatedRunningJobPollLimit).
+//  3. Run 1 hits the run turn budget (MaxTurnsPerRun: 7) and yields cleanly with RunYieldedBudget (exit 6).
+//  4. Run 2 resumes the task with a fresh execution lease, polls the background job, executes
+//     authorized verification (go test), achieves StepComplete, finishes conversing, advances DAG,
+//     and achieves terminal TaskComplete with ExitOK (exit 0).
 func TestRuntime_Endurance_MultiTurnMultiRunLifecycle(t *testing.T) {
 	tasksDir := filepath.Join(t.TempDir(), "tasks")
 	wsDir := filepath.Join(t.TempDir(), "workspace")

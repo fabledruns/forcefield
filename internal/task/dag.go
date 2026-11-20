@@ -122,12 +122,12 @@ func ComputePlanHash(steps []PlanStep) string {
 // RecalculateStepReadiness evaluates and updates the readiness state of all steps in the DAG.
 //
 // Rules:
-// 1. Validates the DAG first; returns an error if invalid.
-// 2. A step in StepPending transitions to StepReady if and only if ALL of its dependencies
-//    are in StepComplete or StepSkipped.
-// 3. A step in StepReady reverts to StepPending if any of its dependencies is no longer
-//    StepComplete or StepSkipped (e.g. if a dependency was tainted or reset).
-// 4. Completed, running, tainted, failed, and skipped statuses are preserved.
+//  1. Validates the DAG first; returns an error if invalid.
+//  2. A step in StepPending transitions to StepReady if and only if ALL of its dependencies
+//     are in StepComplete or StepSkipped.
+//  3. A step in StepReady reverts to StepPending if any of its dependencies is no longer
+//     StepComplete or StepSkipped (e.g. if a dependency was tainted or reset).
+//  4. Completed, running, tainted, failed, and skipped statuses are preserved.
 func RecalculateStepReadiness(steps []PlanStep) ([]PlanStep, error) {
 	if err := ValidateDAG(steps); err != nil {
 		return nil, err

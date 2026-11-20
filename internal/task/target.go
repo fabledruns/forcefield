@@ -87,13 +87,13 @@ func PartitionModifiedFiles(
 // HashTargetFile securely computes the SHA-256 digest of a target file beneath workspaceRoot.
 //
 // Security & Invariants:
-// 1. Path is validated via CleanWorkspacePath (no traversal, no volume IDs, no absolute paths).
-// 2. Sensitive files (such as .env, secret keys) are rejected to prevent sensitive content leaks.
-// 3. Opened via openPathBeneath, which verifies component-by-component that no intermediate directory
-//    or final file is a symlink, junction, or reparse point escaping the workspace root.
-// 4. Verifies the target is a regular file (rejecting directories, device files, FIFOs).
-// 5. Bounds reading to 100 MiB.
-// 6. Fails closed (non-nil error) on missing, unreadable, special, or sensitive files.
+//  1. Path is validated via CleanWorkspacePath (no traversal, no volume IDs, no absolute paths).
+//  2. Sensitive files (such as .env, secret keys) are rejected to prevent sensitive content leaks.
+//  3. Opened via openPathBeneath, which verifies component-by-component that no intermediate directory
+//     or final file is a symlink, junction, or reparse point escaping the workspace root.
+//  4. Verifies the target is a regular file (rejecting directories, device files, FIFOs).
+//  5. Bounds reading to 100 MiB.
+//  6. Fails closed (non-nil error) on missing, unreadable, special, or sensitive files.
 func HashTargetFile(workspaceRoot, relPath string) (string, error) {
 	cleanRel, err := CleanWorkspacePath(relPath)
 	if err != nil {
@@ -138,8 +138,8 @@ func HashTargetFile(workspaceRoot, relPath string) (string, error) {
 // 3. Traversal escaping workspace root is rejected.
 // 4. Paths are deduplicated, normalized, and sorted.
 // 5. If workspaceRoot is provided and non-empty:
-//    - Every path must reside beneath workspaceRoot without escaping symlinks (via openPathBeneath).
-//    - Directories, device files, and non-regular files are rejected.
+//   - Every path must reside beneath workspaceRoot without escaping symlinks (via openPathBeneath).
+//   - Directories, device files, and non-regular files are rejected.
 func ValidateAdoptableTargetPaths(candidates []string, workspaceRoot ...string) ([]string, error) {
 	if len(candidates) == 0 {
 		return []string{}, nil

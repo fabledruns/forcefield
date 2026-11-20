@@ -283,6 +283,7 @@ func (h *FileRevisionHistory) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
 type VerificationExecution struct {
 	Executed    bool     `json:"executed"`
 	Command     string   `json:"command,omitempty"`

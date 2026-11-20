@@ -596,7 +596,7 @@ func (m mockCorruptWatermarkTool) Execute(ctx context.Context, _ map[string]any)
 	if step != nil && step.Progress != nil {
 		step.Progress.RearmAudits = append(step.Progress.RearmAudits, task.StallRearmAuditRecord{
 			GrantID:                 "corrupt-grant-stage7",
-			GrantedAt:              time.Now().UTC(),
+			GrantedAt:               time.Now().UTC(),
 			CumulativeStallsAtGrant: 999, // Future watermark corruption
 			Operator:                "operator-corrupt",
 			Reason:                  "corrupted mid-run tool execution",

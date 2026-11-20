@@ -33,14 +33,14 @@ type runSnapshot struct {
 	// (transport features from the instance, limits from the model
 	// table); capsReported distinguishes "known to lack" from
 	// "too old to say" so unreported providers keep history.
-	caps         providers.Capabilities
-	capsReported bool
-	authRequired bool
-	authEnvVar   string
-	providerName string
-	modelName    string
-	activeAgent  string
-	cfg          *config.Config
+	caps          providers.Capabilities
+	capsReported  bool
+	authRequired  bool
+	authEnvVar    string
+	providerName  string
+	modelName     string
+	activeAgent   string
+	cfg           *config.Config
 	workspaceRoot string
 	// mode selects the tool and prompt policy for this run (see
 	// planmode.go). It is fixed at StreamChat entry, like the rest of

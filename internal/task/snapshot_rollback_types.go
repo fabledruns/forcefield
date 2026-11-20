@@ -115,21 +115,21 @@ type RollbackAction struct {
 
 // RollbackPlan contains the complete result of a read-only rollback preflight scan.
 type RollbackPlan struct {
-	TaskID           string           `json:"task_id"`
-	SnapshotID       string           `json:"snapshot_id"`
-	CreatedAt        time.Time        `json:"created_at"`
-	WorkspaceRoot    string           `json:"workspace_root"`
-	IsEligible       bool             `json:"is_eligible"`
-	IneligibleReason string           `json:"ineligible_reason,omitempty"`
+	TaskID           string    `json:"task_id"`
+	SnapshotID       string    `json:"snapshot_id"`
+	CreatedAt        time.Time `json:"created_at"`
+	WorkspaceRoot    string    `json:"workspace_root"`
+	IsEligible       bool      `json:"is_eligible"`
+	IneligibleReason string    `json:"ineligible_reason,omitempty"`
 
-	TotalActions     int              `json:"total_actions"`
-	SafeCount        int              `json:"safe_count"`
-	ConflictCount    int              `json:"conflict_count"`
-	AmbiguousCount   int              `json:"ambiguous_count"`
-	UnsupportedCount int              `json:"unsupported_count"`
+	TotalActions     int `json:"total_actions"`
+	SafeCount        int `json:"safe_count"`
+	ConflictCount    int `json:"conflict_count"`
+	AmbiguousCount   int `json:"ambiguous_count"`
+	UnsupportedCount int `json:"unsupported_count"`
 
-	Actions          []RollbackAction `json:"actions"`
-	IndexAction      *RollbackAction  `json:"index_action,omitempty"`
+	Actions     []RollbackAction `json:"actions"`
+	IndexAction *RollbackAction  `json:"index_action,omitempty"`
 }
 
 // Validate checks internal invariant consistency for the RollbackPlan.

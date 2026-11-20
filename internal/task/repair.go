@@ -37,9 +37,9 @@ func ComputeRepairFingerprint(stepID string, strategy RepairStrategy, rootCause 
 // CheckRepairLoop inspects repair history to detect infinite repair loops or exceeded bounds.
 // Returns ErrMaxRepairsExceeded if total repairs reach DefaultMaxPlanRepairs.
 // Returns ErrRepairLoopDetected if:
-// 1. The identical fingerprint occurs maxConsecutive times consecutively.
-// 2. The identical fingerprint has already occurred DefaultMaxRecurrentRepairs times within the
-//    sliding DefaultRepairRecurrenceWindow (catching alternating A-B-A-B recurrence early).
+//  1. The identical fingerprint occurs maxConsecutive times consecutively.
+//  2. The identical fingerprint has already occurred DefaultMaxRecurrentRepairs times within the
+//     sliding DefaultRepairRecurrenceWindow (catching alternating A-B-A-B recurrence early).
 func CheckRepairLoop(history []RepairDecision, currentFingerprint string, maxConsecutive int) error {
 	if len(history) >= DefaultMaxPlanRepairs {
 		return fmt.Errorf("%w: total repairs reached ceiling of %d", ErrMaxRepairsExceeded, DefaultMaxPlanRepairs)

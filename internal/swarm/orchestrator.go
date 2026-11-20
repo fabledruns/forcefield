@@ -71,12 +71,12 @@ func (o *Orchestrator) Decompose(title, objective string, verifyCmd []string) ([
 			MaxRetries:     o.config.MaxRetriesPerStep,
 		},
 		{
-			ID:           "step-3",
-			Title:        "Integration & Verification",
-			Description:  fmt.Sprintf("Run complete test suite and verify integration for: %s", title),
-			Intent:       task.IntentVerification,
-			Status:       task.StepPending,
-			Dependencies: []string{"step-2"},
+			ID:            "step-3",
+			Title:         "Integration & Verification",
+			Description:   fmt.Sprintf("Run complete test suite and verify integration for: %s", title),
+			Intent:        task.IntentVerification,
+			Status:        task.StepPending,
+			Dependencies:  []string{"step-2"},
 			AssignedAgent: "devops",
 			Evidence: task.StepEvidence{
 				VerificationCmd: verifyCmd,

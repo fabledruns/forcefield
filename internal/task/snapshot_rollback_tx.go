@@ -286,12 +286,12 @@ func (s *Store) LoadJournal(taskID string) (*RollbackJournal, error) {
 
 // TransactionProvenance aggregates, indexes, and validates transaction records for a task.
 type TransactionProvenance struct {
-	TaskID         string
-	Transactions   []WriteTransaction
-	ByPath         map[string][]WriteTransaction
-	CreatedPaths   map[string]WriteTransaction
-	DeletedPaths   map[string]WriteTransaction
-	ModifiedPaths  map[string][]WriteTransaction
+	TaskID        string
+	Transactions  []WriteTransaction
+	ByPath        map[string][]WriteTransaction
+	CreatedPaths  map[string]WriteTransaction
+	DeletedPaths  map[string]WriteTransaction
+	ModifiedPaths map[string][]WriteTransaction
 
 	// Anomaly diagnostics
 	CorruptFiles    []string

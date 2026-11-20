@@ -81,10 +81,11 @@ type StagingOptions struct {
 // 1. Caller MUST hold exclusive TaskLock for plan.TaskID.
 // 2. Verified same-filesystem/volume boundary for all paths before writing.
 // 3. Staging payload operations strictly follow the matrix:
-//    - OpRestoreFile:   Live backup required, snapshot payload required.
-//    - OpRecreateFile:  Live backup forbidden, snapshot payload required.
-//    - OpQuarantineFile: Live backup required, snapshot payload forbidden.
-//    - OpNoop:          Live backup forbidden, snapshot payload forbidden (zero I/O).
+//   - OpRestoreFile:   Live backup required, snapshot payload required.
+//   - OpRecreateFile:  Live backup forbidden, snapshot payload required.
+//   - OpQuarantineFile: Live backup required, snapshot payload forbidden.
+//   - OpNoop:          Live backup forbidden, snapshot payload forbidden (zero I/O).
+//
 // 4. Temporary files are synced before atomic rename.
 // 5. Parent directories are synced on supported POSIX platforms.
 // 6. Zero workspace file replacement or mutation occurs during this phase.

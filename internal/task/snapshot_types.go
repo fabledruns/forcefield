@@ -112,16 +112,16 @@ type SnapshotExclusion struct {
 
 // GitSnapshotMetadata records the Git baseline at the time of the snapshot without mutating Git state.
 type GitSnapshotMetadata struct {
-	IsGitRepo        bool   `json:"is_git_repo"`
-	HeadCommit       string `json:"head_commit,omitempty"`
-	Branch           string `json:"branch,omitempty"`
-	IsDirty          bool   `json:"is_dirty"`
-	IndexSHA256      string `json:"index_sha256,omitempty"`
-	IndexBackupRel   string `json:"index_backup_rel,omitempty"`
-	HasConflicts     bool   `json:"has_conflicts,omitempty"`
-	HasSubmodules    bool   `json:"has_submodules,omitempty"`
-	HasIntentToAdd   bool   `json:"has_intent_to_add,omitempty"`
-	IsLinkedWorktree bool   `json:"is_linked_worktree,omitempty"`
+	IsGitRepo         bool   `json:"is_git_repo"`
+	HeadCommit        string `json:"head_commit,omitempty"`
+	Branch            string `json:"branch,omitempty"`
+	IsDirty           bool   `json:"is_dirty"`
+	IndexSHA256       string `json:"index_sha256,omitempty"`
+	IndexBackupRel    string `json:"index_backup_rel,omitempty"`
+	HasConflicts      bool   `json:"has_conflicts,omitempty"`
+	HasSubmodules     bool   `json:"has_submodules,omitempty"`
+	HasIntentToAdd    bool   `json:"has_intent_to_add,omitempty"`
+	IsLinkedWorktree  bool   `json:"is_linked_worktree,omitempty"`
 	IsSplitIndex      bool   `json:"is_split_index,omitempty"`
 	HasSparseCheckout bool   `json:"has_sparse_checkout,omitempty"`
 	UnsupportedReason string `json:"unsupported_reason,omitempty"`

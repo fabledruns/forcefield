@@ -799,4 +799,3 @@ func TestTaskStore_CreateTask_DirectoryCreationAndPermissions(t *testing.T) {
 		t.Fatalf("expected %s to be regular file", taskPath)
 	}
 }
-

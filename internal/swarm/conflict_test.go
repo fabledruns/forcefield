@@ -105,8 +105,8 @@ func TestSwarm_FilterNonConflicting_DispatchesMaxDisjoint(t *testing.T) {
 	steps := []task.PlanStep{
 		{ID: "s1", Intent: task.IntentImplementation, TargetFiles: []string{"a.go"}},
 		{ID: "s2", Intent: task.IntentImplementation, TargetFiles: []string{"a.go", "b.go"}}, // Conflicts with s1
-		{ID: "s3", Intent: task.IntentImplementation, TargetFiles: []string{"c.go"}},        // Disjoint
-		{ID: "s4", Intent: task.IntentImplementation, TargetFiles: []string{"d.go"}},        // Disjoint
+		{ID: "s3", Intent: task.IntentImplementation, TargetFiles: []string{"c.go"}},         // Disjoint
+		{ID: "s4", Intent: task.IntentImplementation, TargetFiles: []string{"d.go"}},         // Disjoint
 	}
 
 	activeTargets := map[string]struct{}{}

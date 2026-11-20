@@ -92,7 +92,7 @@ func TestMidStreamInput_NonTaskSession(t *testing.T) {
 
 	m := newSubmitTestModel(t)
 	m.session.TaskID = "" // normal unbound session
-	m.waiting = true     // in-flight response
+	m.waiting = true      // in-flight response
 
 	origMessages := len(m.session.Messages)
 

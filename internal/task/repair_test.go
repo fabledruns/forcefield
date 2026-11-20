@@ -929,9 +929,9 @@ func TestPersistentTask_Clone_DeepCopyIsolation(t *testing.T) {
 				FileHashes:  map[string]string{"file1.go": "hash1"},
 			},
 			Checkpoint: &task.StepCheckpoint{
-				StepID:       "step-1",
+				StepID:         "step-1",
 				UntrackedFiles: []string{"untracked.txt"},
-				FileHashes:   map[string]string{"file1.go": "hash1"},
+				FileHashes:     map[string]string{"file1.go": "hash1"},
 			},
 			Progress: &task.StepProgress{
 				StallStreak:         2,
@@ -957,7 +957,7 @@ func TestPersistentTask_Clone_DeepCopyIsolation(t *testing.T) {
 						FileHashes:  map[string]string{"hist.go": "histhash"},
 					},
 					Checkpoint: &task.StepCheckpoint{
-						StepID:       "hist-step-1",
+						StepID:         "hist-step-1",
 						UntrackedFiles: []string{"hist-untracked.txt"},
 					},
 					Progress: &task.StepProgress{

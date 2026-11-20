@@ -21,15 +21,15 @@ type FailureCategory string
 
 const (
 	FailureNone         FailureCategory = "none"
-	FailureVerification FailureCategory = "verification" // Test or check command failed (exit code != 0, assertions failed)
-	FailureCompilation  FailureCategory = "compilation"  // Build, syntax, or type check error
-	FailureDependency   FailureCategory = "dependency"   // Upstream dependency step failed or was tainted
-	FailureStallStreak  FailureCategory = "stall_streak" // Repeated turns without progress
-	FailureMacroStall   FailureCategory = "macro_stall"  // Reached cumulative macro stall ceiling
-	FailureTainted      FailureCategory = "tainted"      // Target files modified out of order by another step
-	FailureCommandError FailureCategory = "command_error"// Tool execution error (missing file, OS error)
-	FailurePermission   FailureCategory = "permission"   // Permission denied by security or operator
-	FailureTimeout      FailureCategory = "timeout"      // Execution timed out
+	FailureVerification FailureCategory = "verification"  // Test or check command failed (exit code != 0, assertions failed)
+	FailureCompilation  FailureCategory = "compilation"   // Build, syntax, or type check error
+	FailureDependency   FailureCategory = "dependency"    // Upstream dependency step failed or was tainted
+	FailureStallStreak  FailureCategory = "stall_streak"  // Repeated turns without progress
+	FailureMacroStall   FailureCategory = "macro_stall"   // Reached cumulative macro stall ceiling
+	FailureTainted      FailureCategory = "tainted"       // Target files modified out of order by another step
+	FailureCommandError FailureCategory = "command_error" // Tool execution error (missing file, OS error)
+	FailurePermission   FailureCategory = "permission"    // Permission denied by security or operator
+	FailureTimeout      FailureCategory = "timeout"       // Execution timed out
 )
 
 // StepFailureDiagnosis contains evidence-based root-cause analysis for a step failure.
@@ -53,13 +53,13 @@ type StepFailureDiagnosis struct {
 type RepairStrategy string
 
 const (
-	StrategyRetryStep     RepairStrategy = "retry_step"     // Transient failure: reset step to ready for retry
-	StrategySwitchToDebug RepairStrategy = "switch_to_debug"// Verification failure: switch intent from implementation to debugging
-	StrategyInsertStep    RepairStrategy = "insert_step"    // Insert a prerequisite or fix step before the current step
-	StrategyReplaceStep   RepairStrategy = "replace_step"   // Replace failed step with alternative plan steps
-	StrategySplitStep     RepairStrategy = "split_step"     // Split an overly complex step into smaller steps
-	StrategyTaintCascade  RepairStrategy = "taint_cascade"  // Propagate taint to downstream steps requiring re-run
-	StrategyEscalateHuman RepairStrategy = "escalate_human" // Unresolvable automatically: escalate to operator
+	StrategyRetryStep     RepairStrategy = "retry_step"      // Transient failure: reset step to ready for retry
+	StrategySwitchToDebug RepairStrategy = "switch_to_debug" // Verification failure: switch intent from implementation to debugging
+	StrategyInsertStep    RepairStrategy = "insert_step"     // Insert a prerequisite or fix step before the current step
+	StrategyReplaceStep   RepairStrategy = "replace_step"    // Replace failed step with alternative plan steps
+	StrategySplitStep     RepairStrategy = "split_step"      // Split an overly complex step into smaller steps
+	StrategyTaintCascade  RepairStrategy = "taint_cascade"   // Propagate taint to downstream steps requiring re-run
+	StrategyEscalateHuman RepairStrategy = "escalate_human"  // Unresolvable automatically: escalate to operator
 )
 
 // RepairDecision captures a single adaptive repair choice made by the plan repair engine.

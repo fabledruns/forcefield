@@ -616,21 +616,21 @@ func (s *Store) RecordAssessment(
 // evaluation history.
 //
 // Invariants enforced:
-// 1. Task Lock: Exclusive advisory lock acquired before reading or modifying task state.
-// 2. Fresh State: Latest authoritative PersistentTask is loaded from disk under lock.
-// 3. Step & Intent Pinning: Confirms target step exists and its intent matches pinnedIntent.
-//    Never redirects evidence to another step.
-// 4. Target Scoping: Uses declared step.TargetFiles as authoritative scope. Unrelated
-//    modifications do not count as active-step progress. Missing targets fail closed.
-// 5. Verification Authorization: Verification and test execution evidence are sanitized
-//    against trusted step.Evidence.VerificationCmd. Unauthorized commands are stripped
-//    before progress evaluation so model claims cannot self-authorize.
-// 6. Verification Freshness: Hashed at verification time via safe path traversal (openPathBeneath).
-//    Invalidated if relevant target files change afterward. Unrelated changes do not invalidate.
-// 7. Pure Evaluation: EvaluateTurnProgress runs as a pure function over the step history.
-// 8. Terminal Step Protection: Terminal steps (complete, done, failed, skipped) never
-//    accumulate stall streaks; audit evidence is still recorded.
-// 9. Atomic Persistence: Changes are written via temp-file, sync, and atomic rename.
+//  1. Task Lock: Exclusive advisory lock acquired before reading or modifying task state.
+//  2. Fresh State: Latest authoritative PersistentTask is loaded from disk under lock.
+//  3. Step & Intent Pinning: Confirms target step exists and its intent matches pinnedIntent.
+//     Never redirects evidence to another step.
+//  4. Target Scoping: Uses declared step.TargetFiles as authoritative scope. Unrelated
+//     modifications do not count as active-step progress. Missing targets fail closed.
+//  5. Verification Authorization: Verification and test execution evidence are sanitized
+//     against trusted step.Evidence.VerificationCmd. Unauthorized commands are stripped
+//     before progress evaluation so model claims cannot self-authorize.
+//  6. Verification Freshness: Hashed at verification time via safe path traversal (openPathBeneath).
+//     Invalidated if relevant target files change afterward. Unrelated changes do not invalidate.
+//  7. Pure Evaluation: EvaluateTurnProgress runs as a pure function over the step history.
+//  8. Terminal Step Protection: Terminal steps (complete, done, failed, skipped) never
+//     accumulate stall streaks; audit evidence is still recorded.
+//  9. Atomic Persistence: Changes are written via temp-file, sync, and atomic rename.
 func (s *Store) EvaluateAndRecordAssessment(
 	ctx context.Context,
 	taskID, stepID, assessmentID string,
@@ -955,16 +955,16 @@ func (s *Store) EvaluateAndRecordAssessment(
 // short-lived data lock (<task-id>.lock).
 //
 // Invariants enforced:
-// 1. Hierarchical Locking Order: Tier 2 Execution Lease (<task-id>.run.lock) is acquired FIRST.
-//    Tier 1 Data Lock (<task-id>.lock) is acquired SECOND, held only during atomic JSON
-//    mutation, and released immediately. The execution lease is NEVER acquired while holding
-//    the data lock.
-// 2. Exclusive Stale Run Reconciliation: Because the execution lease is held exclusively,
-//    if PersistentTask.ActiveRunID is non-empty, the prior runner has provably terminated or crashed.
-//    That dangling run's TaskRunRecord is reconciled with Outcome: RunInterrupted,
-//    ExitCode: ExitTerminal (2), and CompletedAt: time.Now().
-// 3. Atomic Activation: Sets t.ActiveRunID = newRunID, t.Status = TaskRunning, increments
-//    t.Usage.TotalRuns, appends open TaskRunRecord with StartedAt: time.Now(), and saves atomically.
+//  1. Hierarchical Locking Order: Tier 2 Execution Lease (<task-id>.run.lock) is acquired FIRST.
+//     Tier 1 Data Lock (<task-id>.lock) is acquired SECOND, held only during atomic JSON
+//     mutation, and released immediately. The execution lease is NEVER acquired while holding
+//     the data lock.
+//  2. Exclusive Stale Run Reconciliation: Because the execution lease is held exclusively,
+//     if PersistentTask.ActiveRunID is non-empty, the prior runner has provably terminated or crashed.
+//     That dangling run's TaskRunRecord is reconciled with Outcome: RunInterrupted,
+//     ExitCode: ExitTerminal (2), and CompletedAt: time.Now().
+//  3. Atomic Activation: Sets t.ActiveRunID = newRunID, t.Status = TaskRunning, increments
+//     t.Usage.TotalRuns, appends open TaskRunRecord with StartedAt: time.Now(), and saves atomically.
 func (s *Store) StartRun(ctx context.Context, taskID, newRunID string, opts LockOptions) (*ExecutionLease, *PersistentTask, error) {
 	return s.StartRunWithSession(ctx, taskID, newRunID, "", "", opts)
 }
@@ -1296,13 +1296,13 @@ func (s *Store) FinishRun(
 // the new TurnReservation under the Tier 1 data lock.
 //
 // Invariants enforced:
-// 1. Authorization Gate: Returns ReservationCreated ONLY when a new reservation was committed.
-//    If a reservation is already in flight for this run, returns ReservationAlreadyReserved.
-//    The caller must NEVER dispatch a provider call unless ReservationCreated is returned.
-// 2. Budget Verification: Checks MaxIterations, MaxTurnsPerRun, and MaxTokens against fresh
-//    persisted state before committing.
-// 3. Unknown-Token Policy: If MaxTokens > 0 and Usage.UnknownTokens is true, immediately rejects
-//    with ErrUnknownTokenUsageUnderBudget to prevent unverified model execution.
+//  1. Authorization Gate: Returns ReservationCreated ONLY when a new reservation was committed.
+//     If a reservation is already in flight for this run, returns ReservationAlreadyReserved.
+//     The caller must NEVER dispatch a provider call unless ReservationCreated is returned.
+//  2. Budget Verification: Checks MaxIterations, MaxTurnsPerRun, and MaxTokens against fresh
+//     persisted state before committing.
+//  3. Unknown-Token Policy: If MaxTokens > 0 and Usage.UnknownTokens is true, immediately rejects
+//     with ErrUnknownTokenUsageUnderBudget to prevent unverified model execution.
 func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (ReservationResult, error) {
 	if lease == nil || !lease.IsValid() {
 		return ReservationResult{}, errors.New("valid execution lease required to reserve turn iteration")
@@ -1407,10 +1407,10 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (Rese
 // under the Tier 1 data lock.
 //
 // Invariants enforced:
-// 1. Monotonic Idempotency: If turnIndex <= run.LastReconciledTurn, returns immediately as an idempotent no-op.
-// 2. Ambiguity & Unmetered Token Accounting: If hasAmbiguousAttempts is true, or if reported tokens
-//    are zero, marks UnknownTokens: true, UnmeteredIterations++, and run.TokensUnknown: true.
-// 3. Clears ActiveReservation: Transitions the turn reservation out of pending status.
+//  1. Monotonic Idempotency: If turnIndex <= run.LastReconciledTurn, returns immediately as an idempotent no-op.
+//  2. Ambiguity & Unmetered Token Accounting: If hasAmbiguousAttempts is true, or if reported tokens
+//     are zero, marks UnknownTokens: true, UnmeteredIterations++, and run.TokensUnknown: true.
+//  3. Clears ActiveReservation: Transitions the turn reservation out of pending status.
 func (s *Store) ReconcileTurnUsage(
 	ctx context.Context,
 	lease Lease,
@@ -1540,18 +1540,18 @@ func (s *Store) AcknowledgeUnknownTokens(
 // on a stalled plan step under an active, exclusive Tier 2 ExecutionLease.
 //
 // Invariants enforced:
-// 1. Parameter Validation: Rejects invalid or empty stepID, operator, and reason before locks.
-// 2. Lease Verification: Requires a valid, active ExecutionLease.
-// 3. Data Lock: Acquires exclusive Tier 1 data lock on the task before state access.
-// 4. Authoritative State: Loads fresh PersistentTask from disk under lock.
-// 5. Terminal State Protection: Rejects terminal task states (TaskComplete, TaskFailed, TaskCancelled)
-//    and terminal step states (StepComplete, StepDone, StepFailed, StepSkipped) before mutation.
-// 6. Safe Initialization: Defensively initializes step.Progress if nil before reading cumulative stalls.
-// 7. Non-Destructive Audit: Appends a new StallRearmAuditRecord with a unique GrantID;
-//    never overwrites or clears existing audit records or CumulativeStalls.
-// 8. Streak Reset: Resets transient StallStreak and OscillationStreak to 0.
-// 9. Status Transitions: Transitions StepBlocked -> StepRunning and TaskBlocked/TaskNeedsHuman -> TaskPaused.
-// 10. History Preservation: Preserves all historical TaskRunRecords and token usage intact.
+//  1. Parameter Validation: Rejects invalid or empty stepID, operator, and reason before locks.
+//  2. Lease Verification: Requires a valid, active ExecutionLease.
+//  3. Data Lock: Acquires exclusive Tier 1 data lock on the task before state access.
+//  4. Authoritative State: Loads fresh PersistentTask from disk under lock.
+//  5. Terminal State Protection: Rejects terminal task states (TaskComplete, TaskFailed, TaskCancelled)
+//     and terminal step states (StepComplete, StepDone, StepFailed, StepSkipped) before mutation.
+//  6. Safe Initialization: Defensively initializes step.Progress if nil before reading cumulative stalls.
+//  7. Non-Destructive Audit: Appends a new StallRearmAuditRecord with a unique GrantID;
+//     never overwrites or clears existing audit records or CumulativeStalls.
+//  8. Streak Reset: Resets transient StallStreak and OscillationStreak to 0.
+//  9. Status Transitions: Transitions StepBlocked -> StepRunning and TaskBlocked/TaskNeedsHuman -> TaskPaused.
+//  10. History Preservation: Preserves all historical TaskRunRecords and token usage intact.
 func (s *Store) RearmStepProgress(
 	ctx context.Context,
 	lease Lease,

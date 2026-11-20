@@ -66,12 +66,12 @@ type GitBackupOptions struct {
 
 // GitBackupResult reports the outcome of a Git index backup.
 type GitBackupResult struct {
-	IndexSHA256     string
-	BlobStorageRel  string
-	Bytes           int64
-	IsReused        bool
-	HasFailures     bool
-	FailureReason   string
+	IndexSHA256    string
+	BlobStorageRel string
+	Bytes          int64
+	IsReused       bool
+	HasFailures    bool
+	FailureReason  string
 }
 
 // RestoreIndexHooks provides testing interception points for index restoration transactions.
