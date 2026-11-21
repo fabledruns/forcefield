@@ -7,6 +7,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -392,13 +393,19 @@ workspace:
 `
 
 // Dir returns the Forcefield home directory (~/.forcefield), creating it
-// if necessary.
+// if necessary. If $FORCEFIELD_DIR is set, that directory is used instead.
 func Dir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+	var dir string
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		dir = filepath.Clean(env)
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		dir = filepath.Join(home, ".forcefield")
 	}
-	dir := filepath.Join(home, ".forcefield")
+
 	if info, err := os.Stat(dir); err == nil {
 		// Fast path: the directory already exists, so skip the
 		// create+chmod syscalls. Permissions are still repaired when
@@ -427,8 +434,114 @@ func Dir() (string, error) {
 	return dir, nil
 }
 
-// Path returns the path to config.yaml under the Forcefield home directory.
+// findWorkspaceConfig searches upward from the current working directory for a
+// .forcefield/config.yaml file, stopping at the enclosing Git repository root,
+// user home boundary, or temporary directory boundary. Returns the absolute path
+// to the config file if found, or empty string if not found.
+func findWorkspaceConfig() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return ""
+	}
+	realCwd, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		realCwd = abs
+	}
+	realCwd = strings.TrimPrefix(filepath.Clean(realCwd), `\\?\`)
+
+	// Collect home directory candidates to prevent treating ~/.forcefield/config.yaml
+	// as a workspace configuration.
+	homes := make(map[string]bool)
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if absH, err := filepath.Abs(h); err == nil {
+			if realH, err := filepath.EvalSymlinks(absH); err == nil {
+				homes[strings.ToLower(strings.TrimPrefix(filepath.Clean(realH), `\\?\`))] = true
+			}
+			homes[strings.ToLower(strings.TrimPrefix(filepath.Clean(absH), `\\?\`))] = true
+		}
+	}
+	if hd, hp := os.Getenv("HOMEDRIVE"), os.Getenv("HOMEPATH"); hd != "" && hp != "" {
+		sysHome := filepath.Join(hd, hp)
+		if absH, err := filepath.Abs(sysHome); err == nil {
+			if realH, err := filepath.EvalSymlinks(absH); err == nil {
+				homes[strings.ToLower(strings.TrimPrefix(filepath.Clean(realH), `\\?\`))] = true
+			}
+			homes[strings.ToLower(strings.TrimPrefix(filepath.Clean(absH), `\\?\`))] = true
+		}
+	}
+
+	tempDir := os.TempDir()
+	var realTemp string
+	if absTemp, err := filepath.Abs(tempDir); err == nil {
+		if r, err := filepath.EvalSymlinks(absTemp); err == nil {
+			realTemp = strings.TrimPrefix(filepath.Clean(r), `\\?\`)
+		} else {
+			realTemp = strings.TrimPrefix(filepath.Clean(absTemp), `\\?\`)
+		}
+	}
+	lowerCwd := strings.ToLower(realCwd)
+	lowerTemp := strings.ToLower(realTemp)
+	sep := string(os.PathSeparator)
+	tempPrefix := lowerTemp
+	if !strings.HasSuffix(tempPrefix, sep) {
+		tempPrefix += sep
+	}
+	inTemp := realTemp != "" && (lowerCwd == lowerTemp || strings.HasPrefix(lowerCwd, tempPrefix))
+
+	curr := realCwd
+	for {
+		// Do not treat user home directory as a workspace
+		if homes[strings.ToLower(curr)] {
+			break
+		}
+
+		candidate := filepath.Join(curr, ".forcefield", "config.yaml")
+		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+			return candidate
+		}
+
+		// Stop if we hit a Git repository boundary after checking this directory.
+		gitMarker := filepath.Join(curr, ".git")
+		if _, err := os.Stat(gitMarker); err == nil {
+			break
+		}
+
+		// Never escape from the temporary directory into enclosing system folders.
+		if inTemp && strings.EqualFold(curr, realTemp) {
+			break
+		}
+
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
+	}
+	return ""
+}
+
+// Path returns the path to config.yaml following the documented precedence:
+//  1. $FORCEFIELD_CONFIG
+//  2. $FORCEFIELD_DIR/config.yaml
+//  3. .forcefield/config.yaml in the current directory or its parent workspace
+//  4. ~/.forcefield/config.yaml
 func Path() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_CONFIG")); env != "" {
+		return filepath.Clean(env), nil
+	}
+
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		return filepath.Join(filepath.Clean(env), "config.yaml"), nil
+	}
+
+	if wsCfg := findWorkspaceConfig(); wsCfg != "" {
+		return wsCfg, nil
+	}
+
 	dir, err := Dir()
 	if err != nil {
 		return "", err
@@ -788,13 +901,14 @@ func (c *Config) validate() (ResolvedProvider, error) {
 		}
 	}
 
-	if _, err := sandbox.ParseMode(c.Sandbox.Mode); err != nil {
+	mode, err := sandbox.ParseMode(c.Sandbox.Mode)
+	if err != nil {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.mode: %w", err)
 	}
 	if _, err := sandbox.ParseNetwork(c.Sandbox.WSL.Network); err != nil {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.wsl.network: %w", err)
 	}
-	if c.Sandbox.Mode == string(sandbox.ModeWSL) &&
+	if mode == sandbox.ModeWSL &&
 		c.Sandbox.WSL.Distribution != "" && !sandbox.ValidDistroName(c.Sandbox.WSL.Distribution) {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.wsl.distribution %q is invalid (allowed: letters, digits, '.', '_', '-', and it may not start with '-')",
 			c.Sandbox.WSL.Distribution)
@@ -1024,7 +1138,7 @@ func validateTools(entries map[string]ToolLimits) error {
 		if lim.MaxLines < 0 {
 			return fmt.Errorf("tools.%s.max_lines must be positive (got %d)", name, lim.MaxLines)
 		}
-		if lim.TimeoutSeconds < 0 || lim.TimeoutSeconds > 300 {
+		if math.IsNaN(lim.TimeoutSeconds) || lim.TimeoutSeconds < 0 || lim.TimeoutSeconds > 300 {
 			return fmt.Errorf("tools.%s.timeout_seconds must be between 0 and 300 (got %v)", name, lim.TimeoutSeconds)
 		}
 	}
