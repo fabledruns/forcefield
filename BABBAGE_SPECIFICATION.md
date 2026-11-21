@@ -249,8 +249,9 @@ type PlanStep struct {
 	Dependencies  []string         `json:"dependencies"`
 	Status        StepStatus       `json:"status"`
 	AssignedRun   string           `json:"assigned_run,omitempty"`
-	TargetFiles   []string         `json:"target_files,omitempty"`
-	ModifiedFiles []string         `json:"modified_files,omitempty"`
+	TargetFiles    []string         `json:"target_files,omitempty"`
+	DynamicTargets bool             `json:"dynamic_targets,omitempty"`
+	ModifiedFiles  []string         `json:"modified_files,omitempty"`
 	Evidence      StepEvidence     `json:"evidence,omitempty"`
 	Checkpoint    *StepCheckpoint  `json:"checkpoint,omitempty"`
 	TaintReason   string           `json:"taint_reason,omitempty"`
@@ -595,29 +596,47 @@ func EvaluateTurnProgress(step *task.PlanStep, budget task.TaskBudget, history m
 
 ### 6.1 Exit-Code Semantics
 
-- `ExitOK (0)`: Task completed successfully, clean operator `/pause`, or bounded run yielded cleanly on turn budget.
+- `ExitOK (0)`: All DAG steps completed successfully (`TaskComplete`), or a single DAG step progressed cleanly and yielded the run (`RunYieldedBudget`) because subsequent unblocked DAG steps remain.
 - `ExitTerminal (2)`: Terminal task failure, DAG cycle detected, or explicit operator `/cancel`.
 - `ExitRetryable (3)`: Run stalled on progress streak, or supervisor-restartable crash.
 - `ExitNeedsHuman (4)`: Unresolvable file conflict, concurrent user modification, or untrusted verification command approval needed.
 - `ExitUnverified (5)`: Implementation completed, but verification suite failed to pass.
+- `ExitYieldedBudget (6)`: Bounded run yielded because turn, iteration, or token budgets were exhausted (`RunYieldedBudget`). A supervisor or caller may inspect macro budgets to determine continuation. Never auto-restarted.
+- `ExitPaused (7)`: Operator requested a graceful pause via the `/pause` command or the SIGINT pause trap (`RunInterrupted`). Tier 2 execution leases are cleanly released; supervisor halts immediately and never auto-restarts.
 
-### 6.2 Authoritative Lifecycle Transition Table
+### 6.2 Yielding, Budget Exhaustion, and Operator Pause Semantics
+
+Forcefield Babbage strictly separates three distinct operational conditions:
+
+1. **Successful DAG-step progression (`ExitOK = 0` / `RunYieldedBudget`):** When a run successfully completes the verification contract of an active DAG step and advances the plan, but subsequent unblocked steps remain, the run concludes cleanly with outcome `RunYieldedBudget` and exit code `ExitOK (0)`. The operating system and supervisor observe success while recognizing that execution has yielded until the next run.
+2. **Turn, iteration, or token budget exhaustion (`ExitYieldedBudget = 6` / `RunYieldedBudget`):** When a run exhausts its per-run turn, iteration, or token ceilings before the active step completes, it yields with outcome `RunYieldedBudget` and exit code `ExitYieldedBudget (6)`. A supervisor or caller inspects macro task budgets to decide whether to launch another bounded run.
+3. **Operator-requested pause (`ExitPaused = 7` / `RunInterrupted`):** When an operator explicitly issues `/pause` or sends a SIGINT signal, execution is cancelled with `task.ErrPauseRequested`. The active run settles as `RunInterrupted` with exit code `ExitPaused (7)`, flushes the session checkpoint, and releases the Tier 2 execution lease (`.run.lock`). It must never be described or recorded as `ExitOK (0)`.
+
+### 6.3 Authoritative Lifecycle Transition Table
 
 | Current State | Trigger / Event | Next State | Exit Code | Checkpoint Action | Resumable? | Recovery & Taint Propagation |
 |---|---|---|---|---|---|---|
 | `TaskPending` | Operator executes `ff task run` | `TaskRunning` | `ExitOK` (0) | Capture baseline snapshot | Yes | Validate DAG; transition initial step to `StepReady` |
-| `TaskRunning` | Active step finishes with clean evidence | `TaskRunning` | `ExitOK` (0) | Commit step checkpoint & evidence | Yes | Advance DAG; check for newly ready steps |
+| `TaskRunning` | Active step finishes cleanly; subsequent DAG steps remain | `TaskRunning` | `ExitOK` (0) | Commit step checkpoint & evidence; yield run (`RunYieldedBudget`) | Yes | Advance DAG; check for newly ready steps |
 | `TaskRunning` | All DAG steps achieve `StepComplete` | `TaskComplete` | `ExitOK` (0) | Seal final task evidence | No | Task finished; release advisory lock |
-| `TaskRunning` | Turn budget reached (`MaxTurnsPerRun`) | `TaskPaused` | `ExitOK` (0) | Append `TaskRunRecord` | Yes | Clean yield; ready for subsequent run |
+| `TaskRunning` | Turn, iteration, or token budget exhausted | `TaskPaused` | `ExitYieldedBudget` (6) | Append `TaskRunRecord` (`RunYieldedBudget`) | Yes | Budget exhausted; supervisor/caller inspects macro budgets |
 | `TaskRunning` | `MaxStallStreak` reached (5 unprogressing turns) | `TaskPaused` | `ExitRetryable` (3) | Record stall diagnostic | Yes | Operator may steer or controller may replan |
 | `TaskRunning` | Verification command fails (exit != 0) | `TaskRunning` | `ExitOK` (0) | Record failure evidence | Yes | Transition step intent to `IntentDebugging` |
 | `TaskRunning` | Step modifies file used by prior completed step | `TaskRunning` | `ExitOK` (0) | Update target file hashes | Yes | **Transitive Taint:** Prior step and all its downstream dependents marked `StepTainted` |
 | `TaskRunning` | Unresolvable conflict / Out-of-band user edit | `TaskNeedsHuman` | `ExitNeedsHuman` (4) | Retain workspace intact | Yes | Operator resolves conflict and executes `ff task resume` |
 | `TaskRunning` | Tool crash / Mid-write termination | `TaskRunning` | `ExitRetryable` (3) | Run Algorithm 3.1 recovery pass | Yes | Reconcile completed writes; clean aborted staging files |
-| `TaskRunning` | Operator issues `/pause` or `SIGINT` | `TaskPaused` | `ExitOK` (0) | Graceful flush: wait up to 5s for active tool, save session | Yes | Release OS lock; operator can resume anytime |
+| `TaskRunning` | Operator issues `/pause` or `SIGINT` | `TaskPaused` | `ExitPaused` (7) | Graceful flush: wait up to 5s for active tool, save session (`RunInterrupted`) | Yes | Release Tier 2 lease (`.run.lock`); operator can resume anytime |
 | `TaskRunning` | Operator issues `/cancel` | `TaskCancelled` | `ExitTerminal` (2) | Release OS lock | No | Terminal cancellation; no further execution |
 | `TaskPaused` | Operator issues `ff task resume` | `TaskRunning` | `ExitOK` (0) | Verify workspace matches checkpoint | Yes | Re-acquire OS lock; start next bounded run |
 | `TaskNeedsHuman`| Operator resolves conflict & issues `resume` | `TaskRunning` | `ExitOK` (0) | Re-hash workspace baseline | Yes | Clear conflict; continue execution |
+
+### 6.4 Persistent Task Creation Lifecycle (`ff task create`)
+
+Persistent tasks are initialized and persisted through the `ff task create` CLI command:
+- **Offline Initialization:** Task creation is purely local, deterministic, and sub-millisecond. It never invokes an LLM, never queries model providers, and does not start an execution run.
+- **Initial DAG Structure:** Tasks are created in `TaskPending` status with exactly one initial ready step (`ID: "step-1"`, `Title: <title>`, `Intent: <intent>`, `Status: StepReady`) and `ActiveStepID: "step-1"`. Supported intents are `implementation` (default), `research`, `debugging`, and `verification`. If `--target` is omitted for an implementation step, `DynamicTargets: true` is enabled, permitting exploratory turns without stalling and dynamically adopting target files upon the first verified workspace file write.
+- **Collision Protection:** Task records are persisted via `Store.CreateTask`, which acquires the Tier 1 task data lock (`<id>.lock`), checks for existence under the lock, and fails closed with `ErrTaskExists` if a task with the specified ID already exists on disk.
+- **Subsequent Execution:** The created task is executed by the operator via `ff task run <task-id>`, beginning execution from `step-1` with full intent pinning and anti-stall progress evaluation.
 
 ---
 
