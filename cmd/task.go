@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"forcefield/internal/config"
 	"forcefield/internal/process"
@@ -68,7 +69,11 @@ func resetTaskCreateFlags(cmd *cobra.Command) {
 		_ = cmd.Flags().Set("max-runs", "10")
 		_ = cmd.Flags().Set("max-iterations", "0")
 		_ = cmd.Flags().Set("intent", "implementation")
-		_ = cmd.Flags().Set("target", "")
+		if f := cmd.Flags().Lookup("target"); f != nil {
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				_ = sv.Replace(nil)
+			}
+		}
 		_ = cmd.Flags().Set("verify", "")
 	}
 }
@@ -520,9 +525,6 @@ func runTaskSession(ctx context.Context, taskID string, prompt string, maxTurns 
 		}
 	}
 
-	runTaskFlag = taskID
-	defer func() { runTaskFlag = "" }()
-
 	msgs := []providers.Message{
 		{
 			Role:    providers.UserRole,
@@ -530,7 +532,7 @@ func runTaskSession(ctx context.Context, taskID string, prompt string, maxTurns 
 		},
 	}
 
-	resp, status, warns, err := runHeadlessSession(ctx, rt, msgs)
+	resp, status, warns, err := runHeadlessSession(ctx, rt, msgs, taskID)
 	if err != nil {
 		if task.IsPauseRequested(ctx, err) {
 			fmt.Printf("Task %s paused by operator (run 'ff task resume %s' to continue)\n", taskID, taskID)
@@ -584,9 +586,7 @@ func resumeTaskSession(ctx context.Context, taskID string, maxTurns int) (int, e
 	}
 
 	if resumeSessID != "" {
-		runTaskFlag = taskID
-		defer func() { runTaskFlag = "" }()
-		return resumeRunner(ctx, resumeSessID, maxTurns)
+		return resumeRunner(ctx, resumeSessID, maxTurns, taskID)
 	}
 
 	return taskRunRunner(ctx, taskID, "", maxTurns)

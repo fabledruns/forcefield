@@ -415,10 +415,12 @@ func TestTaskResume_SelectsLatestSession(t *testing.T) {
 	var capturedSessionID string
 	var capturedMaxTurns int
 	var capturedTaskFlag string
-	resumeRunner = func(ctx context.Context, sessionID string, maxTurns int) (int, error) {
+	resumeRunner = func(ctx context.Context, sessionID string, maxTurns int, taskID ...string) (int, error) {
 		capturedSessionID = sessionID
 		capturedMaxTurns = maxTurns
-		capturedTaskFlag = runTaskFlag
+		if len(taskID) > 0 {
+			capturedTaskFlag = taskID[0]
+		}
 		return 0, nil
 	}
 	defer func() { resumeRunner = oldResumeRunner }()
@@ -437,7 +439,7 @@ func TestTaskResume_SelectsLatestSession(t *testing.T) {
 		t.Errorf("captured max turns = %d, want 15", capturedMaxTurns)
 	}
 	if capturedTaskFlag != "task-resume-sess" {
-		t.Errorf("captured runTaskFlag = %q, want task-resume-sess", capturedTaskFlag)
+		t.Errorf("captured taskID = %q, want task-resume-sess", capturedTaskFlag)
 	}
 }
 
@@ -452,8 +454,7 @@ func TestRunHeadlessSession_TaskBinding_PersistsTaskID(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(origWd) }()
 
-	runTaskFlag = "task-persist-001"
-	defer func() { runTaskFlag = "" }()
+	taskID := "task-persist-001"
 
 	rt, err := runtime.New()
 	if err != nil {
@@ -461,7 +462,7 @@ func TestRunHeadlessSession_TaskBinding_PersistsTaskID(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	_, _, _, _ = runHeadlessSession(context.Background(), rt, []providers.Message{{Role: providers.UserRole, Content: "test prompt"}})
+	_, _, _, _ = runHeadlessSession(context.Background(), rt, []providers.Message{{Role: providers.UserRole, Content: "test prompt"}}, taskID)
 
 	entries, err := os.ReadDir(".forcefield/sessions")
 	if err != nil {
