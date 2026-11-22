@@ -38,7 +38,7 @@ var runtimeRun = func(ctx context.Context, msgs []providers.Message) (providers.
 		return providers.Response{}, "", nil, err
 	}
 	defer func() { _ = rt.Close() }()
-	return runHeadlessSession(ctx, rt, msgs)
+	return runHeadlessSession(ctx, rt, msgs, runCmdTask)
 }
 
 // runtimeNew is a package var so tests can inject a fake runtime for
@@ -49,7 +49,7 @@ var runtimeNew = runtime.New
 // Package vars (like agentFlag) so Args validation and tests observe them.
 var resumeSessionID string
 var resumeMaxTurns int
-var runTaskFlag string
+var runCmdTask string
 
 // osExit, resumeRunner, and newEventWriter are seams so tests can
 // observe exit codes, stub the resume path, and inject event-log faults
@@ -103,7 +103,7 @@ func runCommand(args []string) error {
 
 	// Headless resume: continue a persisted session without the TUI.
 	if resumeSessionID != "" {
-		code, err := resumeRunner(ctx, resumeSessionID, resumeMaxTurns)
+		code, err := resumeRunner(ctx, resumeSessionID, resumeMaxTurns, runCmdTask)
 		if err == nil {
 			return nil
 		}
@@ -130,7 +130,7 @@ func runCommand(args []string) error {
 		}
 		response, status, warns, err := runHeadlessSession(ctx, rt, []providers.Message{
 			{Role: providers.UserRole, Content: task},
-		})
+		}, runCmdTask)
 		if err != nil {
 			return mapRunError(err)
 		}
@@ -201,7 +201,7 @@ func mapRunError(err error) error {
 // fails the run through the same session-save gate the resume path
 // applies, and a verified completion whose event log could not be
 // written downgrades to unverified (exit 5) with the reason on stderr.
-func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []providers.Message) (providers.Response, runtime.Status, []string, error) {
+func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []providers.Message, taskID ...string) (providers.Response, runtime.Status, []string, error) {
 	if len(msgs) == 0 {
 		return providers.Response{}, "", nil, errors.New("no task given")
 	}
@@ -214,8 +214,8 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 	if agentFlag != "" {
 		sess.Agent = agentFlag
 	}
-	if runTaskFlag != "" {
-		sess.TaskID = runTaskFlag
+	if len(taskID) > 0 && strings.TrimSpace(taskID[0]) != "" {
+		sess.TaskID = strings.TrimSpace(taskID[0])
 	}
 	taskChars := 0
 	for _, m := range msgs {
@@ -256,10 +256,14 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 		runCtx = runtime.WithExecutionID(runCtx, evw.RunID())
 	}
 	if sess.TaskID != "" {
+		store, err := taskStoreResolver()
+		if err != nil {
+			return providers.Response{}, "", warns, err
+		}
 		runCtx = runtime.WithTaskBinding(runCtx, runtime.TaskBinding{
 			TaskID:       sess.TaskID,
 			SessionID:    sess.ID,
-			Store:        task.DefaultStore(),
+			Store:        store,
 			WorkspaceDir: rt.WorkspaceRoot(),
 		})
 	}
@@ -520,7 +524,7 @@ func mapToolTerminal(result *runtime.ToolResult, terminal orchevents.Type) (orch
 // response is already printed), otherwise the error describes the
 // outcome for stderr. Code 1 marks setup failures (bad flags, unreadable
 // session/config); codes 2-4 are run outcomes. It never restarts itself.
-func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, error) {
+func runResumeSession(ctx context.Context, resumeID string, maxTurns int, taskID ...string) (int, error) {
 	if maxTurns < 0 {
 		return 1, fmt.Errorf("invalid --max-turns %d: must be >= 0 (0 keeps the configured bound)", maxTurns)
 	}
@@ -538,8 +542,8 @@ func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, 
 		sess.Agent = agentFlag
 		_ = sess.Save()
 	}
-	if runTaskFlag != "" && sess.TaskID == "" {
-		sess.TaskID = runTaskFlag
+	if len(taskID) > 0 && strings.TrimSpace(taskID[0]) != "" && sess.TaskID == "" {
+		sess.TaskID = strings.TrimSpace(taskID[0])
 		_ = sess.Save()
 	}
 
@@ -584,10 +588,14 @@ func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, 
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if sess.TaskID != "" {
+		store, err := taskStoreResolver()
+		if err != nil {
+			return 1, err
+		}
 		runCtx = runtime.WithTaskBinding(runCtx, runtime.TaskBinding{
 			TaskID:       sess.TaskID,
 			SessionID:    sess.ID,
-			Store:        task.DefaultStore(),
+			Store:        store,
 			WorkspaceDir: rt.WorkspaceRoot(),
 		})
 	}
@@ -709,7 +717,7 @@ func init() {
 		"cap model-turn iterations for this run (0 keeps the configured bound)",
 	)
 	runCmd.Flags().StringVar(
-		&runTaskFlag,
+		&runCmdTask,
 		"task",
 		"",
 		"bind run to a persistent task ID",
