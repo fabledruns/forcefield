@@ -97,13 +97,13 @@ Manages and executes multi-agent swarm projects under the Babbage task controlle
 
 ```bash
 # Decompose and create a new multi-agent swarm project
-ff swarm create "Build an authenticated Go HTTP server" --concurrency 4 --agent coding
+ff swarm create "Build an authenticated Go HTTP server" --concurrency 4 --agent coding --heartbeat-timeout 30s --heartbeat-interval 2s
 
-# Execute the swarm orchestrator loop
-ff swarm run <project-id>
+# Execute the swarm orchestrator loop (with optional heartbeat overrides)
+ff swarm run <project-id> --heartbeat-timeout 30s --heartbeat-interval 2s
 
 # Resume a paused or yielding swarm project
-ff swarm resume <project-id>
+ff swarm resume <project-id> --heartbeat-timeout 30s --heartbeat-interval 2s
 
 # Inspect project DAG status, worker assignments, and integration checks
 ff swarm status <project-id>
@@ -113,6 +113,10 @@ ff swarm status
 
 # Inspect active workers and heartbeat health
 ff swarm workers <project-id>
+
+# Inspect and safely repair inconsistent or corrupted swarm persistence state
+ff swarm repair <project-id> --dry-run   # Inspection only (no modifications)
+ff swarm repair <project-id>             # Apply safe remediations
 
 # Gracefully pause a running swarm project
 ff swarm pause <project-id> "operator pause"
