@@ -159,3 +159,82 @@ func TestSwarm_EndToEndOrchestration(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationValidator_MultiStepSequentialTargetModification_NoDeadlock(t *testing.T) {
+	wsDir := t.TempDir()
+	iv := NewIntegrationValidator(wsDir)
+
+	filePath := filepath.Join(wsDir, "service.go")
+
+	// Step 1 writes initial version
+	if err := os.WriteFile(filePath, []byte("package service // v1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	h1, err := task.HashTargetFile(wsDir, "service.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2 updates service.go to v2
+	if err := os.WriteFile(filePath, []byte("package service // v2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := task.HashTargetFile(wsDir, "service.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pt := task.NewTask("sequential-targets", "Sequential target modifications")
+	pt.Steps = []task.PlanStep{
+		{
+			ID:          "step-1",
+			Title:       "Create service scaffold",
+			Intent:      task.IntentImplementation,
+			Status:      task.StepComplete,
+			TargetFiles: []string{"service.go"},
+			Evidence: task.StepEvidence{
+				CompletedAt: time.Now().Add(-2 * time.Minute),
+				FileHashes: map[string]string{
+					"service.go": h1,
+				},
+			},
+		},
+		{
+			ID:           "step-2",
+			Title:        "Update service implementation",
+			Intent:       task.IntentImplementation,
+			Status:       task.StepComplete,
+			Dependencies: []string{"step-1"},
+			TargetFiles:  []string{"service.go"},
+			Evidence: task.StepEvidence{
+				CompletedAt: time.Now().Add(-1 * time.Minute),
+				FileHashes: map[string]string{
+					"service.go": h2,
+				},
+			},
+		},
+		{
+			ID:           "step-3",
+			Title:        "Downstream verification",
+			Intent:       task.IntentVerification,
+			Status:       task.StepReady,
+			Dependencies: []string{"step-1", "step-2"},
+		},
+	}
+
+	// Step 3 depends on both step-1 and step-2.
+	// Since step-2 is downstream of step-1 and completed later,
+	// step-2's hash (h2) is the authoritative expected hash.
+	// Disk currently has v2 (h2).
+	if err := iv.ValidatePrerequisiteHashes(pt, pt.Steps[2]); err != nil {
+		t.Fatalf("expected ValidatePrerequisiteHashes to pass for sequential target updates, got: %v", err)
+	}
+
+	// If disk is corrupted to v3 without a step update, validation must fail
+	if err := os.WriteFile(filePath, []byte("package service // v3 corrupt"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := iv.ValidatePrerequisiteHashes(pt, pt.Steps[2]); err == nil {
+		t.Fatal("expected ValidatePrerequisiteHashes to fail when disk is corrupted, but succeeded")
+	}
+}

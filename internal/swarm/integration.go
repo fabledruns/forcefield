@@ -5,11 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"forcefield/internal/process"
 	"forcefield/internal/task"
 )
 
@@ -172,24 +173,110 @@ func (iv *IntegrationValidator) ValidatePrerequisiteHashes(pt *task.PersistentTa
 		if dep.Status != task.StepComplete && dep.Status != task.StepSkipped {
 			return fmt.Errorf("prerequisite step %s is not complete (status=%s)", depID, dep.Status)
 		}
+	}
 
+	// Order the dependencies topologically according to the task DAG so that downstream
+	// steps correctly supersede earlier writes to the same target files.
+	orderedDeps := orderDependenciesByDAG(pt, step.Dependencies)
+
+	latestExpected := make(map[string]string)
+	for _, dep := range orderedDeps {
 		for tPath, expectedHash := range dep.Evidence.FileHashes {
-			if expectedHash == "" {
-				continue
+			if expectedHash != "" {
+				latestExpected[tPath] = expectedHash
 			}
-			actualHash, err := task.HashTargetFile(iv.workspaceDir, tPath)
-			if err != nil {
-				return fmt.Errorf("prerequisite file %q check failed: %w", tPath, err)
-			}
-			if actualHash != expectedHash {
-				return fmt.Errorf("prerequisite file %q was modified concurrently (expected hash %s, got %s)", tPath, expectedHash, actualHash)
-			}
+		}
+	}
+
+	for tPath, expectedHash := range latestExpected {
+		actualHash, err := task.HashTargetFile(iv.workspaceDir, tPath)
+		if err != nil {
+			return fmt.Errorf("prerequisite file %q check failed: %w", tPath, err)
+		}
+		if actualHash != expectedHash {
+			return fmt.Errorf("prerequisite file %q was modified concurrently (expected hash %s, got %s)", tPath, expectedHash, actualHash)
 		}
 	}
 	return nil
 }
 
-// RunIntegrationCheck runs the verification suite command in workspaceDir with timeout and output capture.
+// orderDependenciesByDAG orders depIDs in topological order (ancestors before descendants).
+func orderDependenciesByDAG(pt *task.PersistentTask, depIDs []string) []*task.PlanStep {
+	stepByID := make(map[string]*task.PlanStep, len(pt.Steps))
+	for i := range pt.Steps {
+		stepByID[pt.Steps[i].ID] = &pt.Steps[i]
+	}
+
+	inDegree := make(map[string]int, len(pt.Steps))
+	dependents := make(map[string][]string, len(pt.Steps))
+	for _, s := range pt.Steps {
+		inDegree[s.ID] = 0
+	}
+	for _, s := range pt.Steps {
+		seen := make(map[string]struct{}, len(s.Dependencies))
+		for _, d := range s.Dependencies {
+			if _, ok := seen[d]; !ok && stepByID[d] != nil {
+				seen[d] = struct{}{}
+				inDegree[s.ID]++
+				dependents[d] = append(dependents[d], s.ID)
+			}
+		}
+	}
+
+	queue := make([]string, 0, len(pt.Steps))
+	for _, s := range pt.Steps {
+		if inDegree[s.ID] == 0 {
+			queue = append(queue, s.ID)
+		}
+	}
+
+	topoRank := make(map[string]int, len(pt.Steps))
+	rank := 0
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		topoRank[curr] = rank
+		rank++
+
+		for _, dep := range dependents[curr] {
+			inDegree[dep]--
+			if inDegree[dep] == 0 {
+				queue = append(queue, dep)
+			}
+		}
+	}
+
+	type rankedDep struct {
+		step *task.PlanStep
+		rank int
+	}
+	ranked := make([]rankedDep, 0, len(depIDs))
+	for _, id := range depIDs {
+		if st := stepByID[id]; st != nil {
+			r := topoRank[id]
+			ranked = append(ranked, rankedDep{step: st, rank: r})
+		}
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].rank != ranked[j].rank {
+			return ranked[i].rank < ranked[j].rank
+		}
+		if !ranked[i].step.Evidence.CompletedAt.Equal(ranked[j].step.Evidence.CompletedAt) {
+			return ranked[i].step.Evidence.CompletedAt.Before(ranked[j].step.Evidence.CompletedAt)
+		}
+		return ranked[i].step.ID < ranked[j].step.ID
+	})
+
+	ordered := make([]*task.PlanStep, len(ranked))
+	for i, r := range ranked {
+		ordered[i] = r.step
+	}
+	return ordered
+}
+
+// RunIntegrationCheck runs the verification suite command in workspaceDir with timeout and output capture
+// using the supervised process runner.
 func (iv *IntegrationValidator) RunIntegrationCheck(ctx context.Context, stepID string, cmd []string) (IntegrationCheckRecord, error) {
 	if len(cmd) == 0 {
 		return IntegrationCheckRecord{}, errors.New("empty integration check command")
@@ -206,27 +293,13 @@ func (iv *IntegrationValidator) RunIntegrationCheck(ctx context.Context, stepID 
 	timeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	proc := exec.CommandContext(timeoutCtx, flatArgs[0], flatArgs[1:]...)
-	proc.Dir = iv.workspaceDir
-
 	var outBuf bytes.Buffer
-	proc.Stdout = &outBuf
-	proc.Stderr = &outBuf
-
-	err := proc.Run()
+	exitCode, err := process.RunDir(timeoutCtx, iv.workspaceDir, flatArgs[0], flatArgs[1:], &outBuf, &outBuf, nil)
+	ctxErr := ctx.Err()
+	timeoutErr := timeoutCtx.Err()
 	now := time.Now()
 
-	exitCode := 0
-	passed := true
-	if err != nil {
-		passed = false
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
-		}
-	}
+	passed := (err == nil && exitCode == 0)
 
 	record := IntegrationCheckRecord{
 		StepID:     stepID,
@@ -235,6 +308,16 @@ func (iv *IntegrationValidator) RunIntegrationCheck(ctx context.Context, stepID 
 		Output:     outBuf.String(),
 		Passed:     passed,
 		VerifiedAt: now,
+	}
+
+	if ctxErr != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return record, cause
+		}
+		return record, ctxErr
+	}
+	if timeoutErr != nil {
+		return record, timeoutErr
 	}
 
 	return record, nil
