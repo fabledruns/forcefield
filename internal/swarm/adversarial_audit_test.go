@@ -315,8 +315,9 @@ func TestAudit_MacroBudgetBypassedByWorker(t *testing.T) {
 		t.Errorf("worker execution under WorkerLease failed to update accounting: TotalIterations=%d, TotalRuns=%d, Runs=%d",
 			loadedTask.Usage.TotalIterations, loadedTask.Usage.TotalRuns, len(loadedTask.Runs))
 	}
-	if len(loadedTask.Runs) > 0 && loadedTask.Runs[0].RunID != "worker-research-1" {
-		t.Errorf("expected run record for worker-research-1, got %s", loadedTask.Runs[0].RunID)
+	if len(loadedTask.Runs) > 0 && (loadedTask.Runs[0].RunID == "" || loadedTask.Runs[0].RunID != lease.RunID() || loadedTask.Runs[0].WorkerID != "worker-research-1") {
+		t.Errorf("expected run record with RunID %q and WorkerID %q, got RunID=%q WorkerID=%q",
+			lease.RunID(), "worker-research-1", loadedTask.Runs[0].RunID, loadedTask.Runs[0].WorkerID)
 	}
 }
 
