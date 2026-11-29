@@ -297,6 +297,35 @@ func TestTaskStore_Delete(t *testing.T) {
 	}
 }
 
+func TestValidID_PathTraversal(t *testing.T) {
+	cases := []struct {
+		id    string
+		valid bool
+	}{
+		{id: "valid-task-123", valid: true},
+		{id: "01934f8a-5b6c-7d8e-9f0a-1b2c3d4e5f60", valid: true},
+		{id: ".", valid: false},
+		{id: "..", valid: false},
+		{id: "...", valid: false},
+		{id: "....", valid: false},
+		{id: ".hidden", valid: false},
+		{id: "task.", valid: false},
+		{id: "foo..bar", valid: false},
+		{id: "a/b", valid: false},
+		{id: `a\b`, valid: false},
+		{id: "a:b", valid: false},
+		{id: "../escape", valid: false},
+		{id: "", valid: false},
+	}
+
+	for _, tc := range cases {
+		got := task.ValidID(tc.id)
+		if got != tc.valid {
+			t.Errorf("ValidID(%q) = %v, want %v", tc.id, got, tc.valid)
+		}
+	}
+}
+
 func TestTaskStore_InvalidID(t *testing.T) {
 	tempDir := t.TempDir()
 	store := task.NewStore(tempDir)
@@ -797,5 +826,78 @@ func TestTaskStore_CreateTask_DirectoryCreationAndPermissions(t *testing.T) {
 	}
 	if fileInfo.IsDir() {
 		t.Fatalf("expected %s to be regular file", taskPath)
+	}
+}
+
+func TestTaskStore_Save_RefusesCorruptExistingFile(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+
+	taskID := "task-corrupt-save"
+	filePath, err := store.TaskPath(taskID)
+	if err != nil {
+		t.Fatalf("TaskPath failed: %v", err)
+	}
+
+	garbage := []byte(`{"id": "task-corrupt-save", "broken`)
+	if err := os.WriteFile(filePath, garbage, 0o600); err != nil {
+		t.Fatalf("write garbage failed: %v", err)
+	}
+
+	fresh := task.NewTaskWithID(taskID, "Overwrite Attempt", "Should fail closed")
+	err = store.Save(fresh)
+	if !errors.Is(err, task.ErrCorruptTask) {
+		t.Fatalf("expected ErrCorruptTask when overwriting corrupt file, got: %v", err)
+	}
+
+	diskData, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read back failed: %v", err)
+	}
+	if string(diskData) != string(garbage) {
+		t.Fatalf("corrupt file was modified: got %q, want %q", string(diskData), string(garbage))
+	}
+}
+
+func TestTaskStore_ReconcileTurnUsage_Validation(t *testing.T) {
+	tempDir := t.TempDir()
+	store := task.NewStore(tempDir)
+	ctx := context.Background()
+
+	taskID := "task-reconcile-val"
+	pt := task.NewTaskWithID(taskID, "Reconcile Val", "Test")
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+
+	lease, err := store.AcquireExecutionLease(ctx, taskID, "run-1", task.LockOptions{Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("acquire lease failed: %v", err)
+	}
+	defer lease.Release()
+
+	pt.Runs = append(pt.Runs, task.TaskRunRecord{
+		RunID:     "run-1",
+		StartedAt: time.Now(),
+	})
+	pt.ActiveReservation = &task.TurnReservation{
+		RunID:     "run-1",
+		TurnIndex: 2,
+	}
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save with reservation failed: %v", err)
+	}
+
+	if _, err := store.ReconcileTurnUsage(ctx, lease, 0, 10, 5, time.Millisecond, false); err == nil {
+		t.Fatal("expected error for turnIndex 0")
+	}
+	if _, err := store.ReconcileTurnUsage(ctx, lease, -1, 10, 5, time.Millisecond, false); err == nil {
+		t.Fatal("expected error for negative turnIndex")
+	}
+	if _, err := store.ReconcileTurnUsage(ctx, lease, 1, 10, 5, time.Millisecond, false); err == nil {
+		t.Fatal("expected error for mismatched reservation turnIndex")
+	}
+	if _, err := store.ReconcileTurnUsage(ctx, lease, 2, 10, 5, time.Millisecond, false); err != nil {
+		t.Fatalf("expected matching turnIndex 2 to succeed, got: %v", err)
 	}
 }

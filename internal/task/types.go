@@ -19,11 +19,12 @@ const MaxRecentAssessments = 16
 
 // Sentinel errors for step lookup and validation.
 var (
-	ErrStepNotFound   = errors.New("step not found")
-	ErrIntentMismatch = errors.New("pinned step intent mismatch")
-	ErrTerminalTask   = errors.New("cannot operate on terminal task")
-	ErrEmptyDirective = errors.New("steering directive cannot be empty")
-	ErrPauseRequested = errors.New("task pause requested by operator")
+	ErrStepNotFound    = errors.New("step not found")
+	ErrIntentMismatch  = errors.New("pinned step intent mismatch")
+	ErrTerminalTask    = errors.New("cannot operate on terminal task")
+	ErrEmptyDirective  = errors.New("steering directive cannot be empty")
+	ErrPauseRequested  = errors.New("task pause requested by operator")
+	ErrCancelRequested = errors.New("task cancellation requested by operator")
 
 	// Budget and turn reservation errors
 	ErrBudgetExhausted              = errors.New("task budget exhausted")
@@ -59,6 +60,17 @@ func IsPauseRequested(ctx context.Context, err error) bool {
 		return true
 	}
 	if ctx != nil && errors.Is(context.Cause(ctx), ErrPauseRequested) {
+		return true
+	}
+	return false
+}
+
+// IsCancelRequested reports whether err or ctx cancellation was caused by an operator cancel request.
+func IsCancelRequested(ctx context.Context, err error) bool {
+	if errors.Is(err, ErrCancelRequested) {
+		return true
+	}
+	if ctx != nil && errors.Is(context.Cause(ctx), ErrCancelRequested) {
 		return true
 	}
 	return false
@@ -247,12 +259,13 @@ const (
 // Note: StepPending, StepInProgress, StepDone, and StepBlocked are declared
 // in state.go for single-run working memory compatibility.
 const (
-	StepReady    StepStatus = "ready"
-	StepRunning  StepStatus = "running"
-	StepComplete StepStatus = "complete"
-	StepTainted  StepStatus = "tainted"
-	StepFailed   StepStatus = "failed"
-	StepSkipped  StepStatus = "skipped"
+	StepReady     StepStatus = "ready"
+	StepRunning   StepStatus = "running"
+	StepComplete  StepStatus = "complete"
+	StepTainted   StepStatus = "tainted"
+	StepFailed    StepStatus = "failed"
+	StepSkipped   StepStatus = "skipped"
+	StepCancelled StepStatus = "cancelled"
 )
 
 // StepIntent categorizes what a step intends to accomplish for progress evaluation.
@@ -370,6 +383,10 @@ const (
 type TaskRunRecord struct {
 	RunID              string        `json:"run_id"`
 	SessionID          string        `json:"session_id"`
+	WorkerID           string        `json:"worker_id,omitempty"`
+	WorkerInstanceID   string        `json:"worker_instance_id,omitempty"`
+	WorkerEpoch        int64         `json:"worker_epoch,omitempty"`
+	AssignmentID       string        `json:"assignment_id,omitempty"`
 	StartedAt          time.Time     `json:"started_at"`
 	CompletedAt        time.Time     `json:"completed_at"`
 	StartStepID        string        `json:"start_step_id,omitempty"`
@@ -472,47 +489,51 @@ type StepEvidence struct {
 
 // PlanStep represents a single node in the task execution DAG.
 type PlanStep struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Description    string          `json:"description,omitempty"`
-	Intent         StepIntent      `json:"intent"`
-	Dependencies   []string        `json:"dependencies,omitempty"`
-	Status         StepStatus      `json:"status"`
-	AssignedRun    string          `json:"assigned_run,omitempty"`
-	AssignedAgent  string          `json:"assigned_agent,omitempty"`
-	AssignedWorker string          `json:"assigned_worker,omitempty"`
-	RetryCount     int             `json:"retry_count,omitempty"`
-	MaxRetries     int             `json:"max_retries,omitempty"`
-	TargetFiles    []string        `json:"target_files,omitempty"`
-	DynamicTargets bool            `json:"dynamic_targets,omitempty"`
-	ModifiedFiles  []string        `json:"modified_files,omitempty"`
-	Evidence       StepEvidence    `json:"evidence,omitempty"`
-	Checkpoint     *StepCheckpoint `json:"checkpoint,omitempty"`
-	Progress       *StepProgress   `json:"progress,omitempty"`
-	TaintReason    string          `json:"taint_reason,omitempty"`
-	Error          string          `json:"error,omitempty"`
+	ID                 string          `json:"id"`
+	Title              string          `json:"title"`
+	Description        string          `json:"description,omitempty"`
+	Intent             StepIntent      `json:"intent"`
+	Dependencies       []string        `json:"dependencies,omitempty"`
+	Status             StepStatus      `json:"status"`
+	AssignedRun        string          `json:"assigned_run,omitempty"`
+	AssignedAgent      string          `json:"assigned_agent,omitempty"`
+	AssignedWorker     string          `json:"assigned_worker,omitempty"`
+	WorkerInstanceID   string          `json:"worker_instance_id,omitempty"`
+	WorkerEpoch        int64           `json:"worker_epoch,omitempty"`
+	ActiveAssignmentID string          `json:"active_assignment_id,omitempty"`
+	RetryCount         int             `json:"retry_count,omitempty"`
+	MaxRetries         int             `json:"max_retries,omitempty"`
+	TargetFiles        []string        `json:"target_files,omitempty"`
+	DynamicTargets     bool            `json:"dynamic_targets,omitempty"`
+	ModifiedFiles      []string        `json:"modified_files,omitempty"`
+	Evidence           StepEvidence    `json:"evidence,omitempty"`
+	Checkpoint         *StepCheckpoint `json:"checkpoint,omitempty"`
+	Progress           *StepProgress   `json:"progress,omitempty"`
+	TaintReason        string          `json:"taint_reason,omitempty"`
+	Error              string          `json:"error,omitempty"`
 }
 
 // PersistentTask is the root state persisted in .forcefield/tasks/<task-id>.json.
 type PersistentTask struct {
-	Version            int                       `json:"version"` // Schema version (2)
-	ID                 string                    `json:"id"`
-	Title              string                    `json:"title"`
-	Objective          string                    `json:"objective"`
-	Status             TaskStatus                `json:"status"`
-	CreatedAt          time.Time                 `json:"created_at"`
-	UpdatedAt          time.Time                 `json:"updated_at"`
-	ActiveRunID        string                    `json:"active_run_id,omitempty"`
-	ActiveStepID       string                    `json:"active_step_id,omitempty"`
-	ActiveReservation  *TurnReservation          `json:"active_reservation,omitempty"`
-	Budget             TaskBudget                `json:"budget"`
-	Usage              TaskUsage                 `json:"usage"`
-	Steps              []PlanStep                `json:"steps"`
-	Runs               []TaskRunRecord           `json:"runs"`
-	Steering           []SteeringRecord          `json:"steering"`
-	UnknownTokenAudits []UnknownTokenAuditRecord `json:"unknown_token_audits,omitempty"`
-	PlanHistory        []PlanRevision            `json:"plan_history,omitempty"`
-	RepairHistory      []RepairDecision          `json:"repair_history,omitempty"`
+	Version            int                         `json:"version"` // Schema version (2)
+	ID                 string                      `json:"id"`
+	Title              string                      `json:"title"`
+	Objective          string                      `json:"objective"`
+	Status             TaskStatus                  `json:"status"`
+	CreatedAt          time.Time                   `json:"created_at"`
+	UpdatedAt          time.Time                   `json:"updated_at"`
+	ActiveRunID        string                      `json:"active_run_id,omitempty"`
+	ActiveStepID       string                      `json:"active_step_id,omitempty"`
+	ActiveReservation  *TurnReservation            `json:"active_reservation,omitempty"`
+	ActiveReservations map[string]*TurnReservation `json:"active_reservations,omitempty"`
+	Budget             TaskBudget                  `json:"budget"`
+	Usage              TaskUsage                   `json:"usage"`
+	Steps              []PlanStep                  `json:"steps"`
+	Runs               []TaskRunRecord             `json:"runs"`
+	Steering           []SteeringRecord            `json:"steering"`
+	UnknownTokenAudits []UnknownTokenAuditRecord   `json:"unknown_token_audits,omitempty"`
+	PlanHistory        []PlanRevision              `json:"plan_history,omitempty"`
+	RepairHistory      []RepairDecision            `json:"repair_history,omitempty"`
 }
 
 // NewTask initializes a new PersistentTask with a generated UUID.
@@ -587,7 +608,7 @@ func (t *PersistentTask) Validate() error {
 		}
 
 		switch step.Status {
-		case StepPending, StepInProgress, StepDone, StepBlocked, StepReady, StepRunning, StepComplete, StepTainted, StepFailed, StepSkipped, "":
+		case StepPending, StepInProgress, StepDone, StepBlocked, StepReady, StepRunning, StepComplete, StepTainted, StepFailed, StepSkipped, StepCancelled, "":
 			// Valid
 		default:
 			return fmt.Errorf("step %q has invalid status %q", step.ID, step.Status)
@@ -769,6 +790,18 @@ func (t *PersistentTask) Clone() *PersistentTask {
 		cp.ActiveReservation = &resCopy
 	}
 
+	if t.ActiveReservations != nil {
+		cp.ActiveReservations = make(map[string]*TurnReservation, len(t.ActiveReservations))
+		for k, res := range t.ActiveReservations {
+			if res != nil {
+				resCopy := *res
+				cp.ActiveReservations[k] = &resCopy
+			} else {
+				cp.ActiveReservations[k] = nil
+			}
+		}
+	}
+
 	if t.UnknownTokenAudits != nil {
 		cp.UnknownTokenAudits = append([]UnknownTokenAuditRecord(nil), t.UnknownTokenAudits...)
 	}
@@ -822,6 +855,61 @@ func (s *PlanStep) IsVerificationAuthorized(cmd string, args []string) bool {
 		}
 	}
 	return true
+}
+
+// ClearAttemptEvidence archives any prior completion or verification evidence for this step
+// into HistoricalVerifications (bounded FIFO to MaxHistoricalVerifications) and resets
+// attempt-specific evidence fields while preserving VerificationCmd, Discoveries, and history.
+func (s *PlanStep) ClearAttemptEvidence(now time.Time, reason string) {
+	if s == nil {
+		return
+	}
+
+	if !s.Evidence.CompletedAt.IsZero() || (s.Evidence.ExecutedCmd != "" && s.Evidence.VerificationExit == 0) || len(s.Evidence.FileHashes) > 0 {
+		var hashesCopy map[string]string
+		if s.Evidence.FileHashes != nil {
+			hashesCopy = make(map[string]string, len(s.Evidence.FileHashes))
+			for k, v := range s.Evidence.FileHashes {
+				hashesCopy[k] = v
+			}
+		}
+		var cmdCopy []string
+		if s.Evidence.VerificationCmd != nil {
+			cmdCopy = append([]string(nil), s.Evidence.VerificationCmd...)
+		}
+		var argsCopy []string
+		if s.Evidence.ExecutedArgs != nil {
+			argsCopy = append([]string(nil), s.Evidence.ExecutedArgs...)
+		}
+
+		auditRecord := VerificationAuditRecord{
+			CompletedAt:      s.Evidence.CompletedAt,
+			InvalidatedAt:    now,
+			InvalidReason:    reason,
+			VerificationCmd:  cmdCopy,
+			ExecutedCmd:      s.Evidence.ExecutedCmd,
+			ExecutedArgs:     argsCopy,
+			VerificationExit: s.Evidence.VerificationExit,
+			VerificationOut:  s.Evidence.VerificationOut,
+			FileHashes:       hashesCopy,
+		}
+
+		s.Evidence.HistoricalVerifications = append(
+			append([]VerificationAuditRecord(nil), s.Evidence.HistoricalVerifications...),
+			auditRecord,
+		)
+		if len(s.Evidence.HistoricalVerifications) > MaxHistoricalVerifications {
+			s.Evidence.HistoricalVerifications = s.Evidence.HistoricalVerifications[len(s.Evidence.HistoricalVerifications)-MaxHistoricalVerifications:]
+		}
+	}
+
+	s.Evidence.CompletedAt = time.Time{}
+	s.Evidence.CommittedTreeHash = ""
+	s.Evidence.FileHashes = nil
+	s.Evidence.ExecutedCmd = ""
+	s.Evidence.ExecutedArgs = nil
+	s.Evidence.VerificationExit = -1
+	s.Evidence.VerificationOut = ""
 }
 
 // RecordAssessment records an accepted progress assessment on the step, updating
@@ -881,7 +969,7 @@ func (s *PlanStep) RecordAssessment(
 
 	// Terminal step check: completed or terminal steps must not accumulate stall streaks.
 	// Evidence is committed to history for audit purposes, but streaks remain unchanged.
-	isTerminal := (s.Status == StepComplete || s.Status == StepDone || s.Status == StepFailed || s.Status == StepSkipped)
+	isTerminal := (s.Status == StepComplete || s.Status == StepDone || s.Status == StepFailed || s.Status == StepSkipped || s.Status == StepCancelled)
 	if isTerminal {
 		s.Progress.LastVerdict = assessment.Verdict
 		if assessment.Reason != "" {
@@ -964,6 +1052,61 @@ func (t *PersistentTask) RecordStepAssessment(
 	return applied, nil
 }
 
+// SettleAbandonedRun reconciles any active turn reservation and marks an open
+// run record as interrupted when a worker run is abandoned or crashes.
+func (t *PersistentTask) SettleAbandonedRun(runID, reason string, exitCode int, now time.Time) bool {
+	if t == nil || strings.TrimSpace(runID) == "" {
+		return false
+	}
+
+	res, hasRes := t.ActiveReservations[runID]
+	if res == nil && t.ActiveReservation != nil && t.ActiveReservation.RunID == runID {
+		res = t.ActiveReservation
+	}
+
+	changed := false
+	if res != nil {
+		if !res.Reconciled {
+			t.Usage.UnknownTokens = true
+			t.Usage.UnmeteredIterations++
+			for i := range t.Runs {
+				if t.Runs[i].RunID == runID {
+					t.Runs[i].TokensUnknown = true
+					break
+				}
+			}
+		}
+		if hasRes {
+			delete(t.ActiveReservations, runID)
+		}
+		if t.ActiveReservation != nil && t.ActiveReservation.RunID == runID {
+			t.ActiveReservation = nil
+		}
+		changed = true
+	}
+
+	for i := range t.Runs {
+		if t.Runs[i].RunID == runID && t.Runs[i].CompletedAt.IsZero() {
+			t.Runs[i].CompletedAt = now
+			t.Runs[i].Outcome = RunInterrupted
+			if exitCode == 0 {
+				exitCode = ExitTerminal
+			}
+			t.Runs[i].ExitCode = exitCode
+			if t.Runs[i].Duration == 0 {
+				t.Runs[i].Duration = now.Sub(t.Runs[i].StartedAt)
+			}
+			if t.Runs[i].Summary == "" && reason != "" {
+				t.Runs[i].Summary = reason
+			}
+			changed = true
+			break
+		}
+	}
+
+	return changed
+}
+
 // -------------------------------------------------------------------------
 // Atomic File-Write Transactions & Durable Recovery Records
 // -------------------------------------------------------------------------
@@ -1010,8 +1153,12 @@ type DurableRecoveryRecord struct {
 
 // LockDiagnostic is stored inside .forcefield/tasks/<task-id>.lock purely for diagnostics.
 type LockDiagnostic struct {
-	PID        int       `json:"pid"`
-	Hostname   string    `json:"hostname"`
-	AcquiredAt time.Time `json:"acquired_at"`
-	RunID      string    `json:"run_id"`
+	PID              int       `json:"pid"`
+	Hostname         string    `json:"hostname"`
+	AcquiredAt       time.Time `json:"acquired_at"`
+	RunID            string    `json:"run_id"`
+	WorkerID         string    `json:"worker_id,omitempty"`
+	WorkerInstanceID string    `json:"worker_instance_id,omitempty"`
+	AssignmentID     string    `json:"assignment_id,omitempty"`
+	WorkerEpoch      int64     `json:"worker_epoch,omitempty"`
 }

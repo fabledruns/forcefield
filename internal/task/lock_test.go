@@ -526,3 +526,21 @@ func TestLock_ReplacedLockFileDetection(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerLockPath_AllowsSingleDotAndRejectsTraversal(t *testing.T) {
+	store := task.NewStore(t.TempDir())
+
+	got, err := store.WorkerLockPath("task-1", "step.1")
+	if err != nil {
+		t.Fatalf("expected step.1 to be accepted, got error: %v", err)
+	}
+	if filepath.Base(got) != "task-1.step.1.worker.lock" {
+		t.Fatalf("unexpected lock path base: %q", filepath.Base(got))
+	}
+
+	for _, bad := range []string{"", "..", "step..1", "a/b", `a\b`, ".hidden", "step."} {
+		if _, err := store.WorkerLockPath("task-1", bad); err == nil {
+			t.Errorf("expected error for invalid step id %q, got nil", bad)
+		}
+	}
+}

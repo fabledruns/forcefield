@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,11 +36,16 @@ func ValidID(id string) bool {
 	if id == "" || len(id) > maxIDLen {
 		return false
 	}
-	if strings.ContainsAny(id, `/\\:`) {
+	if strings.ContainsAny(id, "/\\:\x00 \t\r\n") {
 		return false
 	}
-	switch id {
-	case ".", "..":
+	if strings.Contains(id, "..") {
+		return false
+	}
+	if strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".") {
+		return false
+	}
+	if filepath.Clean(id) != id || filepath.Base(id) != id {
 		return false
 	}
 	return true
@@ -64,6 +70,12 @@ func (c Corruption) Error() string {
 // Store manages persistent task storage on disk.
 type Store struct {
 	dir string
+
+	// saveFailure is a test-only fault-injection seam. When non-nil, Save
+	// returns it instead of writing. It is guarded because orchestrator runs
+	// and worker goroutines can save concurrently.
+	mu          sync.RWMutex
+	saveFailure error
 }
 
 // NewStore creates a Store rooted at dir.
@@ -79,6 +91,21 @@ func DefaultStore() *Store {
 // Dir returns the directory where this store persists task records.
 func (s *Store) Dir() string {
 	return s.dir
+}
+
+// SetSaveFailureForTest injects a persistence failure into Save. Passing nil
+// restores normal saves. It exists so tests can exercise save-failure paths
+// deterministically without depending on filesystem permission semantics.
+func (s *Store) SetSaveFailureForTest(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveFailure = err
+}
+
+func (s *Store) saveFailureForTest() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.saveFailure
 }
 
 // TaskPath returns the file path for a task JSON file.
@@ -224,6 +251,9 @@ func (s *Store) Save(t *PersistentTask) error {
 	if t == nil {
 		return errors.New("cannot save nil task")
 	}
+	if err := s.saveFailureForTest(); err != nil {
+		return err
+	}
 	if !validID(t.ID) {
 		return fmt.Errorf("%w: %q", ErrInvalidTaskID, t.ID)
 	}
@@ -250,17 +280,18 @@ func (s *Store) Save(t *PersistentTask) error {
 		return err
 	}
 
-	// If the file already exists on disk, check if it's an unsupported future version
+	// If the file already exists on disk, check if it's corrupt or an unsupported future version
 	// before overwriting.
 	if existingData, err := os.ReadFile(path); err == nil {
 		var probe struct {
 			Version int `json:"version"`
 		}
-		if jsonErr := json.Unmarshal(existingData, &probe); jsonErr == nil {
-			if probe.Version > CurrentSchemaVersion {
-				return fmt.Errorf("%w: existing file %s has version %d, refusing to overwrite with version %d",
-					ErrUnsupportedVersion, path, probe.Version, t.Version)
-			}
+		if jsonErr := json.Unmarshal(existingData, &probe); jsonErr != nil {
+			return fmt.Errorf("%w: existing file %s is corrupt (%v); refusing to overwrite",
+				ErrCorruptTask, path, jsonErr)
+		} else if probe.Version > CurrentSchemaVersion {
+			return fmt.Errorf("%w: existing file %s has version %d, refusing to overwrite with version %d",
+				ErrUnsupportedVersion, path, probe.Version, t.Version)
 		}
 	}
 
@@ -766,6 +797,7 @@ func (s *Store) EvaluateAndRecordAssessment(
 				step.Status = StepRunning
 				step.Progress.LastReason = invalidationAuditReason
 				step.Evidence.CompletedAt = time.Time{}
+				step.Evidence.CommittedTreeHash = ""
 				step.Evidence.VerificationExit = -1
 				step.Evidence.VerificationOut = ""
 				step.Evidence.ExecutedCmd = ""
@@ -1096,7 +1128,10 @@ func (s *Store) StartWorkerRun(
 		return nil, errors.New("exclusive worker lease required to start worker run")
 	}
 	taskID := lease.TaskID()
-	runID := lease.WorkerID()
+	runID := lease.RunID()
+	if strings.TrimSpace(runID) == "" {
+		return nil, errors.New("empty run id on worker lease")
+	}
 
 	dataLock, err := s.AcquireLock(ctx, taskID, LockOptions{Timeout: 5 * time.Second})
 	if err != nil {
@@ -1113,38 +1148,40 @@ func (s *Store) StartWorkerRun(
 		return nil, fmt.Errorf("%w: cannot start worker run on task %s with status %q", ErrTerminalTask, taskID, t.Status)
 	}
 
+	for i := range t.Runs {
+		if t.Runs[i].RunID == runID {
+			if t.Runs[i].CompletedAt.IsZero() {
+				return t, nil
+			}
+			return nil, fmt.Errorf("%w: run %s", ErrRunClosed, runID)
+		}
+	}
+
 	if t.Budget.MaxRuns > 0 && t.Usage.TotalRuns >= t.Budget.MaxRuns {
 		return nil, fmt.Errorf("%w: current %d >= max %d", ErrRunBudgetExhausted, t.Usage.TotalRuns, t.Budget.MaxRuns)
 	}
 
 	now := time.Now()
-
-	found := false
-	for i := range t.Runs {
-		if t.Runs[i].RunID == runID && t.Runs[i].CompletedAt.IsZero() {
-			found = true
-			break
-		}
+	startStep := stepID
+	if startStep == "" {
+		startStep = lease.StepID()
 	}
+	newRunRecord := TaskRunRecord{
+		RunID:            runID,
+		SessionID:        sessionID,
+		StartedAt:        now,
+		StartStepID:      startStep,
+		WorkerID:         lease.WorkerID(),
+		WorkerInstanceID: lease.WorkerInstanceID(),
+		WorkerEpoch:      lease.WorkerEpoch(),
+		AssignmentID:     lease.AssignmentID(),
+	}
+	t.Runs = append(t.Runs, newRunRecord)
+	t.Usage.TotalRuns++
+	t.UpdatedAt = now
 
-	if !found {
-		startStep := stepID
-		if startStep == "" {
-			startStep = lease.StepID()
-		}
-		newRunRecord := TaskRunRecord{
-			RunID:       runID,
-			SessionID:   sessionID,
-			StartedAt:   now,
-			StartStepID: startStep,
-		}
-		t.Runs = append(t.Runs, newRunRecord)
-		t.Usage.TotalRuns++
-		t.UpdatedAt = now
-
-		if err := s.Save(t); err != nil {
-			return nil, fmt.Errorf("saving task %s after worker run start: %w", taskID, err)
-		}
+	if err := s.Save(t); err != nil {
+		return nil, fmt.Errorf("saving task %s after worker run start: %w", taskID, err)
 	}
 
 	return t, nil
@@ -1183,16 +1220,32 @@ func (s *Store) FinishRun(
 	now := time.Now()
 
 	// Settle dangling active reservation if any was left un-reconciled
-	if t.ActiveReservation != nil && !t.ActiveReservation.Reconciled && t.ActiveReservation.RunID == runID {
-		t.Usage.UnknownTokens = true
-		t.Usage.UnmeteredIterations++
+	settledUnmetered := false
+	if t.ActiveReservations != nil {
+		if res, ok := t.ActiveReservations[runID]; ok {
+			if res != nil && !res.Reconciled {
+				t.Usage.UnknownTokens = true
+				t.Usage.UnmeteredIterations++
+				settledUnmetered = true
+			}
+			delete(t.ActiveReservations, runID)
+		}
+	}
+	if t.ActiveReservation != nil && t.ActiveReservation.RunID == runID {
+		if !t.ActiveReservation.Reconciled && !settledUnmetered {
+			t.Usage.UnknownTokens = true
+			t.Usage.UnmeteredIterations++
+			settledUnmetered = true
+		}
+		t.ActiveReservation = nil
+	}
+	if settledUnmetered {
 		for i := range t.Runs {
 			if t.Runs[i].RunID == runID {
 				t.Runs[i].TokensUnknown = true
 				break
 			}
 		}
-		t.ActiveReservation = nil
 	}
 
 	found := false
@@ -1338,6 +1391,16 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (Rese
 
 	// 1. In-flight reservation check:
 	// If a reservation is already active and un-reconciled for this run, report already reserved.
+	if isWorker && t.ActiveReservations != nil {
+		if res := t.ActiveReservations[runID]; res != nil && !res.Reconciled {
+			return ReservationResult{
+				Status:    ReservationAlreadyReserved,
+				Task:      t,
+				TurnID:    res.TurnID,
+				TurnIndex: res.TurnIndex,
+			}, nil
+		}
+	}
 	if t.ActiveReservation != nil && t.ActiveReservation.RunID == runID && !t.ActiveReservation.Reconciled {
 		return ReservationResult{
 			Status:    ReservationAlreadyReserved,
@@ -1356,12 +1419,12 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (Rese
 	}
 
 	// 4. Settle dangling prior reservation if any was left un-reconciled
-	if t.ActiveReservation != nil && !t.ActiveReservation.Reconciled {
+	if !isWorker && t.ActiveReservation != nil && !t.ActiveReservation.Reconciled {
 		if t.ActiveReservation.RunID == runID {
 			t.Usage.UnknownTokens = true
 			t.Usage.UnmeteredIterations++
 			run.TokensUnknown = true
-		} else if !isWorker {
+		} else {
 			// In single-agent mode (ExecutionLease), an un-reconciled reservation from any other run is dangling/crashed
 			t.Usage.UnknownTokens = true
 			t.Usage.UnmeteredIterations++
@@ -1380,14 +1443,20 @@ func (s *Store) ReserveNextTurnIteration(ctx context.Context, lease Lease) (Rese
 	t.Usage.TotalIterations++
 
 	turnID := fmt.Sprintf("%s:turn:%d", runID, nextTurnIndex)
-	if !isWorker || t.ActiveReservation == nil || t.ActiveReservation.RunID == runID {
-		t.ActiveReservation = &TurnReservation{
-			TurnID:     turnID,
-			RunID:      runID,
-			TurnIndex:  nextTurnIndex,
-			ReservedAt: time.Now(),
-			Reconciled: false,
+	newReservation := &TurnReservation{
+		TurnID:     turnID,
+		RunID:      runID,
+		TurnIndex:  nextTurnIndex,
+		ReservedAt: time.Now(),
+		Reconciled: false,
+	}
+	if isWorker {
+		if t.ActiveReservations == nil {
+			t.ActiveReservations = make(map[string]*TurnReservation)
 		}
+		t.ActiveReservations[runID] = newReservation
+	} else {
+		t.ActiveReservation = newReservation
 	}
 	t.UpdatedAt = time.Now()
 
@@ -1422,6 +1491,9 @@ func (s *Store) ReconcileTurnUsage(
 	if lease == nil || !lease.IsValid() {
 		return nil, errors.New("valid execution lease required to reconcile turn usage")
 	}
+	if turnIndex <= 0 {
+		return nil, fmt.Errorf("invalid turn index %d: must be positive", turnIndex)
+	}
 	taskID := lease.TaskID()
 	runID := lease.RunID()
 
@@ -1453,6 +1525,21 @@ func (s *Store) ReconcileTurnUsage(
 		return t, nil
 	}
 
+	// If an active un-reconciled reservation exists for this run, verify turnIndex matches.
+	if _, isWorker := lease.(*WorkerLease); isWorker {
+		if t.ActiveReservations != nil {
+			if res, ok := t.ActiveReservations[runID]; ok && res != nil && res.TurnIndex != turnIndex {
+				return nil, fmt.Errorf("turn index mismatch for run %s: active reservation is for turn %d, got %d",
+					runID, res.TurnIndex, turnIndex)
+			}
+		}
+	} else {
+		if t.ActiveReservation != nil && t.ActiveReservation.RunID == runID && t.ActiveReservation.TurnIndex != turnIndex {
+			return nil, fmt.Errorf("turn index mismatch for run %s: active reservation is for turn %d, got %d",
+				runID, t.ActiveReservation.TurnIndex, turnIndex)
+		}
+	}
+
 	// Accumulate metrics
 	totalTokens := promptTokens + completionTokens
 	run.TokensUsed += totalTokens
@@ -1471,6 +1558,11 @@ func (s *Store) ReconcileTurnUsage(
 
 	run.LastReconciledTurn = turnIndex
 
+	if t.ActiveReservations != nil {
+		if res, ok := t.ActiveReservations[runID]; ok && res != nil && res.TurnIndex == turnIndex {
+			delete(t.ActiveReservations, runID)
+		}
+	}
 	if t.ActiveReservation != nil && t.ActiveReservation.RunID == runID && t.ActiveReservation.TurnIndex == turnIndex {
 		t.ActiveReservation = nil
 	}
@@ -1596,7 +1688,7 @@ func (s *Store) RearmStepProgress(
 	}
 
 	// Reject terminal step states
-	if step.Status == StepComplete || step.Status == StepDone || step.Status == StepFailed || step.Status == StepSkipped {
+	if step.Status == StepComplete || step.Status == StepDone || step.Status == StepFailed || step.Status == StepSkipped || step.Status == StepCancelled {
 		return nil, fmt.Errorf("cannot rearm terminal step %s (status: %q)", cleanStepID, step.Status)
 	}
 
