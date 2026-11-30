@@ -81,12 +81,18 @@ func (s *Supervisor) TerminateAll() {
 	}
 	s.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, e := range entries {
-		if e.Stdin != nil {
-			_ = e.Stdin.Close()
-		}
-		_ = Terminate(e.Cmd)
+		wg.Add(1)
+		go func(entry *ProcessEntry) {
+			defer wg.Done()
+			if entry.Stdin != nil {
+				_ = entry.Stdin.Close()
+			}
+			_ = Terminate(entry.Cmd)
+		}(e)
 	}
+	wg.Wait()
 }
 
 // KillAll forcefully terminates every active subprocess immediately.
@@ -101,12 +107,18 @@ func (s *Supervisor) KillAll() {
 	}
 	s.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, e := range entries {
-		_ = Kill(e.Cmd)
-		if e.Release != nil {
-			e.Release()
-		}
+		wg.Add(1)
+		go func(entry *ProcessEntry) {
+			defer wg.Done()
+			_ = Kill(entry.Cmd)
+			if entry.Release != nil {
+				entry.Release()
+			}
+		}(e)
 	}
+	wg.Wait()
 }
 
 // WaitAll waits for all registered subprocesses to exit up to the specified timeout.

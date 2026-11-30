@@ -25,6 +25,7 @@ func Configure(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
+	configurePlatform(cmd)
 }
 
 // Track is a no-op on Unix: Configure already established group
