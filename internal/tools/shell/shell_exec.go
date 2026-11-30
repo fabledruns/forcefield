@@ -186,7 +186,7 @@ func (s *Shell) ExecuteStream(ctx context.Context, args map[string]any, onChunk 
 	cmd.Stderr = stderrWriter
 
 	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		_ = stdoutReader.Close()
 		_ = stdoutWriter.Close()
 		_ = stderrReader.Close()
