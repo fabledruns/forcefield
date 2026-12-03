@@ -2,8 +2,10 @@ package swarm
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,5 +113,89 @@ func TestSwarm_ParallelExecutionOfDisjointSteps(t *testing.T) {
 	}
 	if finalTask.Status != task.TaskComplete {
 		t.Errorf("final task status = %v, want TaskComplete", finalTask.Status)
+	}
+}
+
+func TestSwarm_OrchestratorShutdown_DrainsWorkersAndNeverDeadlocks(t *testing.T) {
+	wsDir := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	swarmStore, _, cleanup := setupTestSwarmStore(t)
+	defer cleanup()
+
+	const numWorkers = 25
+	var startedCount int64
+	var completedCount int64
+
+	runtimeFactory := func(agentType string) (*runtime.Runtime, error) {
+		atomic.AddInt64(&startedCount, 1)
+		defer atomic.AddInt64(&completedCount, 1)
+
+		time.Sleep(100 * time.Millisecond)
+
+		p := &mockScriptedProvider{
+			events: []providers.StreamEvent{
+				{Text: "done"},
+			},
+		}
+		return runtime.NewTestRuntime(p), nil
+	}
+
+	cfg := DefaultConfig()
+	cfg.MaxConcurrency = numWorkers
+	orch := NewOrchestrator(swarmStore, wsDir, runtimeFactory, cfg)
+
+	steps := make([]task.PlanStep, numWorkers)
+	for i := 0; i < numWorkers; i++ {
+		steps[i] = task.PlanStep{
+			ID:            fmt.Sprintf("step-%d", i),
+			Title:         fmt.Sprintf("Step %d", i),
+			Intent:        task.IntentImplementation,
+			Status:        task.StepReady,
+			AssignedAgent: "coding",
+			TargetFiles:   []string{fmt.Sprintf("file_%d.go", i)},
+			MaxRetries:    2,
+		}
+	}
+
+	pt, _, err := orch.CreateProject(context.Background(), "swarm-shutdown-drain", "Shutdown Drain Test", "Objective", steps)
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel after short delay so shutdown occurs while all 20 workers are in flight
+	go func() {
+		for atomic.LoadInt64(&startedCount) < 25 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	baselineGoroutines := goruntime.NumGoroutine()
+
+	doneCh := make(chan struct{})
+	go func() {
+		_, _ = orch.Run(ctx, pt.ID)
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+		// Orchestrator returned
+	case <-time.After(3 * time.Second):
+		t.Fatal("orchestrator Run deadlocked on shutdown")
+	}
+
+	// Give a moment for background workers to attempt teardown
+	time.Sleep(300 * time.Millisecond)
+
+	// In the defective code, workers 17-25 block on `workerDone <- w.WorkerID` because
+	// the buffer is only 16 and nobody is reading, leaking >= 9 goroutines.
+	leakedGoroutines := goruntime.NumGoroutine() - baselineGoroutines
+	if leakedGoroutines >= 8 {
+		t.Fatalf("goroutine leak: %d excess worker goroutines leaked on shutdown (stuck on workerDone channel send)", leakedGoroutines)
 	}
 }

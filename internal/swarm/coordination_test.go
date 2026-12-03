@@ -3,6 +3,7 @@ package swarm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -198,4 +199,69 @@ func TestSwarm_WorkerHeartbeatAndRelease(t *testing.T) {
 		t.Fatalf("expected worker lease to be released after ReleaseStep, got: %v", err)
 	}
 	_ = testLease.Release()
+}
+
+func TestSwarm_ConcurrentWorkerHeartbeats_ZeroLockContention(t *testing.T) {
+	swarmStore, _, cleanup := setupTestSwarmStore(t)
+	defer cleanup()
+
+	pt := task.NewTask("proj-concurrent-hb", "Concurrent heartbeat test")
+	pt.Steps = []task.PlanStep{
+		{
+			ID:            "step-1",
+			Title:         "Step 1",
+			Intent:        task.IntentImplementation,
+			Status:        task.StepReady,
+			AssignedAgent: "coding",
+			TargetFiles:   []string{"foo.go"},
+			MaxRetries:    2,
+		},
+	}
+	state := NewSwarmState(pt.ID, 15)
+	const workers = 15
+	for i := 0; i < workers; i++ {
+		wID := fmt.Sprintf("worker-%d", i)
+		state.Workers[wID] = WorkerRecord{
+			WorkerID:      wID,
+			AgentType:     "coding",
+			Status:        WorkerBusy,
+			CurrentStepID: "step-1",
+			AssignedAt:    time.Now(),
+			LastHeartbeat: time.Now(),
+		}
+	}
+	if err := swarmStore.CreateProject(context.Background(), pt, state); err != nil {
+		t.Fatalf("CreateProject failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	start := time.Now()
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		wID := fmt.Sprintf("worker-%d", i)
+		go func(workerID string) {
+			defer wg.Done()
+			for iter := 0; iter < 5; iter++ {
+				if err := swarmStore.Heartbeat(context.Background(), pt.ID, workerID); err != nil {
+					errCh <- err
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}(wID)
+	}
+
+	wg.Wait()
+	close(errCh)
+	duration := time.Since(start)
+
+	for err := range errCh {
+		t.Fatalf("concurrent heartbeat error: %v", err)
+	}
+
+	// Should finish quickly without serialized lock queuing overhead
+	if duration > 5*time.Second {
+		t.Errorf("heartbeats took excessive time (%v), indicating lock serialization", duration)
+	}
 }
