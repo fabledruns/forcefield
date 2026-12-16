@@ -341,6 +341,7 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 
 	runID := uuid.NewString()
 	binding, hasBinding := TaskBindingFrom(ctx)
+	budgeter, hasBudgeter := TurnBudgeterFrom(ctx)
 	var taskStore *task.Store
 	if hasBinding {
 		taskStore = binding.ResolveStore()
@@ -373,7 +374,7 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		} else if binding.WorkerLease != nil && binding.WorkerLease.IsValid() {
 			lease = binding.WorkerLease
 			ownsLease = false
-			runID = binding.WorkerLease.WorkerID()
+			runID = binding.WorkerLease.RunID()
 			if _, startErr := taskStore.StartWorkerRun(ctx, binding.WorkerLease, binding.SessionID, binding.StepID); startErr != nil {
 				emit(Event{Type: EventError, Err: fmt.Errorf("starting worker run %s: %w", binding.TaskID, startErr), TaskState: snapshotPtr(state)})
 				return
@@ -520,27 +521,56 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			currentTurnIndex int
 			reservedTurn     bool
 		)
-		if hasBinding && binding.TaskID != "" && lease != nil {
-			res, resErr := taskStore.ReserveNextTurnIteration(ctx, lease)
+		if hasBudgeter {
+			res, resErr := budgeter.ReserveTurn(ctx)
 			if resErr != nil {
-				if errors.Is(resErr, task.ErrIterationBudgetExhausted) ||
-					errors.Is(resErr, task.ErrRunTurnBudgetExhausted) ||
-					errors.Is(resErr, task.ErrTokenBudgetExhausted) {
-					settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, resErr.Error())
-					state.SetStatus(task.StatusBlocked)
-					r.emitBlocked(emit, state, resErr.Error())
-					return
-				}
 				if errors.Is(resErr, task.ErrUnknownTokenUsageUnderBudget) {
 					settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, resErr.Error())
 					state.SetStatus(task.StatusBlocked)
 					r.emitBlocked(emit, state, resErr.Error())
 					return
 				}
+				if errors.Is(resErr, task.ErrIterationBudgetExhausted) ||
+					errors.Is(resErr, task.ErrRunTurnBudgetExhausted) ||
+					errors.Is(resErr, task.ErrTokenBudgetExhausted) ||
+					errors.Is(resErr, task.ErrBudgetExhausted) {
+					settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, resErr.Error())
+					state.SetStatus(task.StatusBlocked)
+					r.emitBlocked(emit, state, resErr.Error())
+					return
+				}
+				settleRun(task.RunFailed, task.ExitTerminal, resErr.Error())
+				emit(Event{Type: EventError, Err: fmt.Errorf("reserving turn: %w", resErr), TaskState: snapshotPtr(state)})
+				return
+			}
+			currentTurnIndex = res.TurnIndex
+			reservedTurn = true
+		} else if hasBinding && binding.TaskID != "" && lease != nil {
+			res, resErr := taskStore.ReserveNextTurnIteration(ctx, lease)
+			if resErr != nil {
+				if errors.Is(resErr, task.ErrUnknownTokenUsageUnderBudget) {
+					settleRun(task.RunNeedsHuman, task.ExitNeedsHuman, resErr.Error())
+					state.SetStatus(task.StatusBlocked)
+					r.emitBlocked(emit, state, resErr.Error())
+					return
+				}
+				if errors.Is(resErr, task.ErrIterationBudgetExhausted) ||
+					errors.Is(resErr, task.ErrRunTurnBudgetExhausted) ||
+					errors.Is(resErr, task.ErrTokenBudgetExhausted) ||
+					errors.Is(resErr, task.ErrBudgetExhausted) {
+					settleRun(task.RunYieldedBudget, task.ExitYieldedBudget, resErr.Error())
+					state.SetStatus(task.StatusBlocked)
+					r.emitBlocked(emit, state, resErr.Error())
+					return
+				}
+				settleRun(task.RunFailed, task.ExitTerminal, resErr.Error())
 				emit(Event{Type: EventError, Err: fmt.Errorf("reserving turn: %w", resErr), TaskState: snapshotPtr(state)})
 				return
 			}
 			if res.Status != task.ReservationCreated {
+				msg := fmt.Sprintf("turn reservation returned unexpected status %q", res.Status)
+				settleRun(task.RunFailed, task.ExitTerminal, msg)
+				emit(Event{Type: EventError, Err: errors.New(msg), TaskState: snapshotPtr(state)})
 				return
 			}
 			currentTurnIndex = res.TurnIndex
@@ -596,14 +626,44 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 		tr.TurnStart(int64(iteration), len(windowed), estimateMessagesTokens(windowed))
 		response, hasAmbiguous, err := r.runModelTurn(ctx, windowed, emit, snap)
 		turnDuration := time.Since(turnStart)
-		if reservedTurn && lease != nil {
-			if err != nil {
-				_, _ = taskStore.ReconcileTurnUsage(ctx, lease, currentTurnIndex, 0, 0, turnDuration, true)
-			} else {
-				promptTok := int64(response.Usage.PromptTokens)
-				compTok := int64(response.Usage.CompletionTokens)
-				_, _ = taskStore.ReconcileTurnUsage(ctx, lease, currentTurnIndex, promptTok, compTok, turnDuration, hasAmbiguous)
+		if reservedTurn {
+			reconcileCtx, cancelReconcile := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if hasBudgeter {
+				var recErr error
+				if err != nil {
+					recErr = budgeter.ReconcileUsage(reconcileCtx, currentTurnIndex, 0, 0, turnDuration, true)
+				} else {
+					promptTok := int64(response.Usage.PromptTokens)
+					compTok := int64(response.Usage.CompletionTokens)
+					recErr = budgeter.ReconcileUsage(reconcileCtx, currentTurnIndex, promptTok, compTok, turnDuration, hasAmbiguous)
+				}
+				if recErr != nil {
+					wrappedRecErr := fmt.Errorf("reconciling turn usage: %w", recErr)
+					if err == nil {
+						err = wrappedRecErr
+					} else {
+						err = errors.Join(err, wrappedRecErr)
+					}
+				}
+			} else if lease != nil {
+				var recErr error
+				if err != nil {
+					_, recErr = taskStore.ReconcileTurnUsage(reconcileCtx, lease, currentTurnIndex, 0, 0, turnDuration, true)
+				} else {
+					promptTok := int64(response.Usage.PromptTokens)
+					compTok := int64(response.Usage.CompletionTokens)
+					_, recErr = taskStore.ReconcileTurnUsage(reconcileCtx, lease, currentTurnIndex, promptTok, compTok, turnDuration, hasAmbiguous)
+				}
+				if recErr != nil {
+					wrappedRecErr := fmt.Errorf("reconciling turn usage: %w", recErr)
+					if err == nil {
+						err = wrappedRecErr
+					} else {
+						err = errors.Join(err, wrappedRecErr)
+					}
+				}
 			}
+			cancelReconcile()
 		}
 		if err != nil {
 			tr.TurnError(int64(iteration), err, time.Since(turnStart))
@@ -644,12 +704,17 @@ func (r *Runtime) run(ctx context.Context, messages []providers.Message, emit fu
 			if hasBinding && binding.TaskID != "" {
 				isStepComplete := false
 				var currentTask *task.PersistentTask
-				if t, err := taskStore.Load(binding.TaskID); err == nil {
-					currentTask = t
-					if step := t.FindStep(pinnedStepID); step != nil {
-						if step.Status == task.StepComplete {
-							isStepComplete = true
-						}
+				t, loadErr := taskStore.Load(binding.TaskID)
+				if loadErr != nil {
+					msg := fmt.Sprintf("loading task %s to verify step completion: %v", binding.TaskID, loadErr)
+					settleRun(task.RunFailed, task.ExitTerminal, msg)
+					emit(Event{Type: EventError, Err: fmt.Errorf("loading task %s to verify step completion: %w", binding.TaskID, loadErr), TaskState: snapshotPtr(state)})
+					return
+				}
+				currentTask = t
+				if step := t.FindStep(pinnedStepID); step != nil {
+					if step.Status == task.StepComplete {
+						isStepComplete = true
 					}
 				}
 				if !isStepComplete {

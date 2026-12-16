@@ -901,7 +901,7 @@ func (o *Orchestrator) runChild(
 	}
 	childScope.snap = &childSnap
 
-	childCtx, cancel := context.WithCancel(ctx)
+	childCtx, cancel := context.WithCancel(WithoutTaskBinding(ctx))
 	defer cancel()
 
 	history := []providers.Message{{Role: providers.UserRole, Content: taskText}}

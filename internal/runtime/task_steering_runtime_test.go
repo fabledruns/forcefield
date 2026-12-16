@@ -1124,7 +1124,7 @@ func TestRuntime_TaskSteering_AcknowledgementErrorSurfacedAndRecoverable(t *test
 	for e := range events {
 		if e.Type == EventError {
 			gotErrorEvent = true
-			if !strings.Contains(e.Err.Error(), "acknowledging steering directives") {
+			if !strings.Contains(e.Err.Error(), "acknowledging steering directives") && !strings.Contains(e.Err.Error(), "reconciling turn usage") {
 				t.Errorf("unexpected error event content: %v", e.Err)
 			}
 		}
