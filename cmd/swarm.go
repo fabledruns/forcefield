@@ -21,6 +21,7 @@ import (
 	"forcefield/internal/signals"
 	"forcefield/internal/swarm"
 	"forcefield/internal/task"
+	"forcefield/internal/worker"
 )
 
 // swarmStoreResolver returns the swarm store backed by taskStoreResolver.
@@ -64,8 +65,20 @@ var (
 	swarmCreateVerify      string
 	swarmCreateMaxTurns    int
 
-	swarmRunMaxTurns    int
-	swarmResumeMaxTurns int
+	swarmCreateHeartbeatTimeout  time.Duration
+	swarmCreateHeartbeatInterval time.Duration
+
+	swarmRunMaxTurns          int
+	swarmRunHeartbeatTimeout  time.Duration
+	swarmRunHeartbeatInterval time.Duration
+	swarmRunSubprocess        bool
+
+	swarmResumeMaxTurns          int
+	swarmResumeHeartbeatTimeout  time.Duration
+	swarmResumeHeartbeatInterval time.Duration
+	swarmResumeSubprocess        bool
+
+	swarmRepairDryRun   bool
 	swarmIntegrationRun bool
 )
 
@@ -101,8 +114,11 @@ agent assignments (coding, research, devops), and persist project state.`,
 			return fmt.Errorf("%w: %q", task.ErrInvalidTaskID, projectID)
 		}
 
+		if swarmCreateConcurrency < 0 {
+			return fmt.Errorf("invalid --concurrency %d: must be >= 0", swarmCreateConcurrency)
+		}
 		concurrency := swarmCreateConcurrency
-		if concurrency <= 0 {
+		if concurrency == 0 {
 			concurrency = 3
 		}
 
@@ -114,8 +130,26 @@ agent assignments (coding, research, devops), and persist project state.`,
 		cfg := swarm.DefaultConfig()
 		cfg.MaxConcurrency = concurrency
 		cfg.DefaultAgent = agent
+		if swarmCreateMaxTurns < 0 {
+			return fmt.Errorf("invalid --max-turns %d: must be >= 0", swarmCreateMaxTurns)
+		}
 		if swarmCreateMaxTurns > 0 {
 			cfg.MaxTurnsPerStep = swarmCreateMaxTurns
+		}
+		if swarmCreateHeartbeatTimeout < 0 {
+			return fmt.Errorf("invalid --heartbeat-timeout %s: must be >= 0", swarmCreateHeartbeatTimeout)
+		}
+		if swarmCreateHeartbeatTimeout > 0 {
+			cfg.HeartbeatTimeout = swarmCreateHeartbeatTimeout
+		}
+		if swarmCreateHeartbeatInterval < 0 {
+			return fmt.Errorf("invalid --heartbeat-interval %s: must be >= 0", swarmCreateHeartbeatInterval)
+		}
+		if swarmCreateHeartbeatInterval > 0 {
+			cfg.HeartbeatInterval = swarmCreateHeartbeatInterval
+		}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid swarm configuration: %w", err)
 		}
 
 		wsRoot := swarmWorkspaceResolver()
@@ -190,11 +224,42 @@ and progress evaluation until complete, paused, or blocked.`,
 		wsRoot := swarmWorkspaceResolver()
 
 		cfg := swarm.DefaultConfig()
+		if swarmRunMaxTurns < 0 {
+			return fmt.Errorf("invalid --max-turns %d: must be >= 0", swarmRunMaxTurns)
+		}
 		if swarmRunMaxTurns > 0 {
 			cfg.MaxTurnsPerStep = swarmRunMaxTurns
 		}
+		if swarmRunHeartbeatTimeout < 0 {
+			return fmt.Errorf("invalid --heartbeat-timeout %s: must be >= 0", swarmRunHeartbeatTimeout)
+		}
+		if swarmRunHeartbeatTimeout > 0 {
+			cfg.HeartbeatTimeout = swarmRunHeartbeatTimeout
+		}
+		if swarmRunHeartbeatInterval < 0 {
+			return fmt.Errorf("invalid --heartbeat-interval %s: must be >= 0", swarmRunHeartbeatInterval)
+		}
+		if swarmRunHeartbeatInterval > 0 {
+			cfg.HeartbeatInterval = swarmRunHeartbeatInterval
+		}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid swarm configuration: %w", err)
+		}
 
 		orch := swarm.NewOrchestrator(store, wsRoot, swarmRuntimeFactory, cfg)
+		if swarmRunSubprocess {
+			pool := worker.NewPool(worker.PoolConfig{
+				MaxWorkers: cfg.MaxConcurrency,
+				LaunchConfig: worker.LaunchConfig{
+					Args: []string{"worker", "--stdio", "--runtime", "--workspace", wsRoot},
+					Dir:  wsRoot,
+				},
+			})
+			defer func() { _ = pool.CloseAll(context.Background()) }()
+			orch.WithSubprocessPool(pool, swarm.SubprocessWorkerConfig{
+				HeartbeatInterval: cfg.HeartbeatInterval,
+			})
+		}
 
 		sigCoord := signals.NewCoordinator(context.Background())
 		defer func() { _ = sigCoord.Close() }()
@@ -233,11 +298,42 @@ var swarmResumeCmd = &cobra.Command{
 		wsRoot := swarmWorkspaceResolver()
 
 		cfg := swarm.DefaultConfig()
+		if swarmResumeMaxTurns < 0 {
+			return fmt.Errorf("invalid --max-turns %d: must be >= 0", swarmResumeMaxTurns)
+		}
 		if swarmResumeMaxTurns > 0 {
 			cfg.MaxTurnsPerStep = swarmResumeMaxTurns
 		}
+		if swarmResumeHeartbeatTimeout < 0 {
+			return fmt.Errorf("invalid --heartbeat-timeout %s: must be >= 0", swarmResumeHeartbeatTimeout)
+		}
+		if swarmResumeHeartbeatTimeout > 0 {
+			cfg.HeartbeatTimeout = swarmResumeHeartbeatTimeout
+		}
+		if swarmResumeHeartbeatInterval < 0 {
+			return fmt.Errorf("invalid --heartbeat-interval %s: must be >= 0", swarmResumeHeartbeatInterval)
+		}
+		if swarmResumeHeartbeatInterval > 0 {
+			cfg.HeartbeatInterval = swarmResumeHeartbeatInterval
+		}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid swarm configuration: %w", err)
+		}
 
 		orch := swarm.NewOrchestrator(store, wsRoot, swarmRuntimeFactory, cfg)
+		if swarmResumeSubprocess {
+			pool := worker.NewPool(worker.PoolConfig{
+				MaxWorkers: cfg.MaxConcurrency,
+				LaunchConfig: worker.LaunchConfig{
+					Args: []string{"worker", "--stdio", "--runtime", "--workspace", wsRoot},
+					Dir:  wsRoot,
+				},
+			})
+			defer func() { _ = pool.CloseAll(context.Background()) }()
+			orch.WithSubprocessPool(pool, swarm.SubprocessWorkerConfig{
+				HeartbeatInterval: cfg.HeartbeatInterval,
+			})
+		}
 
 		sigCoord := signals.NewCoordinator(context.Background())
 		defer func() { _ = sigCoord.Close() }()
@@ -445,6 +541,38 @@ var swarmIntegrationCmd = &cobra.Command{
 	},
 }
 
+var swarmRepairCmd = &cobra.Command{
+	Use:   "repair <project-id>",
+	Short: "Inspect and repair inconsistent swarm state",
+	Long: `Diagnose and optionally repair persistent state corruption in a swarm project.
+
+Safe to run on a stopped project. Refuses to run while an orchestrator is active.
+Use --dry-run to inspect detected anomalies without applying modifications.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		defer func() {
+			_ = cmd.Flags().Set("dry-run", "false")
+			swarmRepairDryRun = false
+		}()
+
+		store, err := swarmStoreResolver()
+		if err != nil {
+			return err
+		}
+		projectID := args[0]
+		report, err := store.RepairSwarm(cmd.Context(), projectID, dryRun)
+		if err != nil {
+			if errors.Is(err, swarm.ErrRepairRunning) {
+				return fmt.Errorf("project %s: orchestrator is currently active; stop it before repairing", projectID)
+			}
+			return fmt.Errorf("repair project %s: %w", projectID, err)
+		}
+		fmt.Fprint(cmd.OutOrStdout(), swarm.FormatHumanReport(report))
+		return nil
+	},
+}
+
 func printSwarmProjectList(w io.Writer, store *swarm.Store, projects []*swarm.SwarmState) {
 	if len(projects) == 0 {
 		fmt.Fprintln(w, "No swarm projects found.")
@@ -594,9 +722,21 @@ func init() {
 	swarmCreateCmd.Flags().StringVar(&swarmCreateAgent, "agent", "coding", "default agent specialization (coding, research, devops, cyber, docs)")
 	swarmCreateCmd.Flags().StringVar(&swarmCreateVerify, "verify", "", "verification command to authorize for integration steps")
 	swarmCreateCmd.Flags().IntVar(&swarmCreateMaxTurns, "max-turns", 30, "cap model turns per step run attempt")
+	swarmCreateCmd.Flags().DurationVar(&swarmCreateHeartbeatTimeout, "heartbeat-timeout", 30*time.Second, "inactivity timeout before reclaiming a worker (min 15s)")
+	swarmCreateCmd.Flags().DurationVar(&swarmCreateHeartbeatInterval, "heartbeat-interval", 2*time.Second, "interval between worker heartbeat flushes")
 
 	swarmRunCmd.Flags().IntVar(&swarmRunMaxTurns, "max-turns", 0, "cap model turns per step run attempt (0 keeps default)")
+	swarmRunCmd.Flags().DurationVar(&swarmRunHeartbeatTimeout, "heartbeat-timeout", 0, "override inactivity timeout before reclaiming a worker (0 uses default 30s)")
+	swarmRunCmd.Flags().DurationVar(&swarmRunHeartbeatInterval, "heartbeat-interval", 0, "override interval between worker heartbeat flushes (0 uses default 2s)")
+	swarmRunCmd.Flags().BoolVar(&swarmRunSubprocess, "subprocess", false, "execute swarm steps in isolated worker subprocesses")
+
 	swarmResumeCmd.Flags().IntVar(&swarmResumeMaxTurns, "max-turns", 0, "cap model turns per step resume attempt (0 keeps default)")
+	swarmResumeCmd.Flags().DurationVar(&swarmResumeHeartbeatTimeout, "heartbeat-timeout", 0, "override inactivity timeout before reclaiming a worker (0 uses default 30s)")
+	swarmResumeCmd.Flags().DurationVar(&swarmResumeHeartbeatInterval, "heartbeat-interval", 0, "override interval between worker heartbeat flushes (0 uses default 2s)")
+	swarmResumeCmd.Flags().BoolVar(&swarmResumeSubprocess, "subprocess", false, "execute swarm steps in isolated worker subprocesses")
+
+	swarmRepairCmd.Flags().BoolVar(&swarmRepairDryRun, "dry-run", false, "inspect detected anomalies without applying modifications")
+
 	swarmIntegrationCmd.Flags().BoolVar(&swarmIntegrationRun, "run", false, "execute an on-demand integration check suite")
 
 	swarmCmd.AddCommand(swarmCreateCmd)
@@ -607,6 +747,7 @@ func init() {
 	swarmCmd.AddCommand(swarmPauseCmd)
 	swarmCmd.AddCommand(swarmCancelCmd)
 	swarmCmd.AddCommand(swarmIntegrationCmd)
+	swarmCmd.AddCommand(swarmRepairCmd)
 
 	rootCmd.AddCommand(swarmCmd)
 }
