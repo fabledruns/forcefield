@@ -40,7 +40,7 @@ func IsSensitivePath(path string) bool {
 	if idx := strings.LastIndexByte(noVol, '/'); idx >= 0 {
 		base = noVol[idx+1:]
 	}
-	lowerBase := strings.ToLower(base)
+	lowerBase := strings.TrimRight(strings.ToLower(base), ". ")
 
 	// .env, .env.*, .env.local etc (any file starting with .env)
 	if lowerBase == ".env" || strings.HasPrefix(lowerBase, ".env.") {
@@ -54,7 +54,7 @@ func IsSensitivePath(path string) bool {
 		return true
 	}
 	// SSH directory or files
-	if lowerBase == ".ssh" || strings.Contains(lowerPath, "/.ssh/") || strings.HasSuffix(lowerPath, "/.ssh") || lowerPath == ".ssh" {
+	if lowerBase == ".ssh" || strings.HasPrefix(lowerPath, ".ssh/") || strings.Contains(lowerPath, "/.ssh/") || strings.HasSuffix(lowerPath, "/.ssh") || lowerPath == ".ssh" {
 		return true
 	}
 	// Common SSH key filenames (even outside .ssh folder)

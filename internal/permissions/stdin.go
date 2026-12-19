@@ -51,6 +51,9 @@ func (a *StdinAsker) Ask(ctx context.Context, req Request) (Prompt, error) {
 	// be captured by logs or pipes. Display only; the approval decision
 	// itself is unaffected.
 	fmt.Fprintf(out, "\nTool wants permission\n\nTool:\n%s\n\nArguments:\n%s\n", req.Tool, redact.Scrub(string(args)))
+	if req.ResolvedPath != "" {
+		fmt.Fprintf(out, "\nResolved path:\n%s\n", redact.Scrub(req.ResolvedPath))
+	}
 
 	// Child-agent attribution: a delegated child's ask shows the chain
 	// that led there (root first) so the operator is never left guessing

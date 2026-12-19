@@ -312,10 +312,17 @@ func (e EditFile) Execute(ctx context.Context, args map[string]any) (tools.Resul
 		e.preCommitHook(resolved)
 	}
 
-	// Concurrent modification check: re-stat the file to ensure no other process altered it.
-	postStat, err := os.Stat(resolved)
+	// Concurrent modification check: re-lstat the file to ensure no other process altered it
+	// or replaced it with a symlink or non-regular file.
+	postStat, err := os.Lstat(resolved)
 	if err != nil {
 		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: %v", path, err)}, nil
+	}
+	if postStat.Mode()&os.ModeSymlink != 0 || !postStat.Mode().IsRegular() {
+		return tools.Result{
+			IsError: true,
+			Content: fmt.Sprintf("cannot edit %s: path is no longer a regular file", path),
+		}, nil
 	}
 	if !postStat.ModTime().Equal(originalModTime) || postStat.Size() != originalSize {
 		return tools.Result{

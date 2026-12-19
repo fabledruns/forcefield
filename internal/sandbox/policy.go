@@ -187,6 +187,11 @@ func EnsureWithinWorkspace(workspace, path string) (string, error) {
 		}
 		return resolved, nil
 	}
+	if info, lerr := os.Lstat(abs); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s is a dangling symlink", ErrInvalidDir, abs)
+	} else if lerr != nil && !os.IsNotExist(lerr) {
+		return "", fmt.Errorf("%w: %s (%v)", ErrInvalidDir, abs, lerr)
+	}
 	// Not existent: walk existing ancestors to catch symlink escapes.
 	cur := abs
 	for {
@@ -199,7 +204,7 @@ func EnsureWithinWorkspace(workspace, path string) (string, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			continue
+			return "", fmt.Errorf("%w: %s (%v)", ErrInvalidDir, cur, err)
 		}
 		resolvedParent, err := EvalLinks(cur)
 		if err != nil {

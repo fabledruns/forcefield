@@ -60,6 +60,16 @@ func TestIsSensitivePath(t *testing.T) {
 		{"src/main.go::$DATA", false},
 		{"config.yaml::$DATA", false},
 		{"C:\\project\\main.go::$DATA", false},
+		// Relative .ssh/ prefix and Windows trailing dots/spaces
+		{".ssh/config", true},
+		{".ssh/custom_file", true},
+		{".env.", true},
+		{".env ", true},
+		{".env. ", true},
+		{"id_rsa.", true},
+		{"id_rsa ", true},
+		{"secret.key. ", true},
+		{"cert.pem..", true},
 	}
 	for _, tc := range cases {
 		if got := IsSensitivePath(tc.path); got != tc.want {
