@@ -272,6 +272,10 @@ func (o *OllamaProvider) StreamChat(ctx context.Context, messages []Message, too
 		decoder := json.NewDecoder(resp.Body)
 
 		for {
+			if ctx.Err() != nil {
+				return
+			}
+
 			var chunk ollamaStreamResponse
 
 			err := decoder.Decode(&chunk)
@@ -283,6 +287,9 @@ func (o *OllamaProvider) StreamChat(ctx context.Context, messages []Message, too
 			}
 
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				send(StreamEvent{
 					Err: err,
 				})

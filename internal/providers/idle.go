@@ -214,11 +214,13 @@ func (r *idleTimeoutReader) deliver(p []byte, res readResult) (int, error, bool)
 // unblocks its in-flight read), and reports the transient failure.
 func (r *idleTimeoutReader) expire() (int, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.expired = true
 	r.stopPump()
-	_ = r.rc.Close()
-	return 0, &idleTimeoutError{idle: r.idle}
+	rc := r.rc
+	idle := r.idle
+	r.mu.Unlock()
+	_ = rc.Close()
+	return 0, &idleTimeoutError{idle: idle}
 }
 
 // Close stops the pump, releases the timer state, and forwards the
