@@ -89,31 +89,37 @@ func Launch(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("worker launcher: stdin pipe: %w", err)
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	// Use os.Pipe directly instead of cmd.StdoutPipe so cmd.Wait() does not
+	// close the read end out from under Client.readLoop while final frames
+	// (e.g. MsgShutdownAck) are still being drained.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdinPipe.Close()
 		return nil, fmt.Errorf("worker launcher: stdout pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
 	stderrBuf := newBoundedBuffer(stderrLimit)
 	cmd.Stderr = stderrBuf
 
 	process.Configure(cmd)
 	if err := process.Start(cmd); err != nil {
 		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
 		return nil, fmt.Errorf("worker launcher: start %q: %w", binary, err)
 	}
+	_ = stdoutW.Close()
 	release := process.Track(cmd)
 
 	client, err := NewClient(ClientConfig{
-		Reader:          stdoutPipe,
+		Reader:          stdoutR,
 		Writer:          stdinPipe,
 		ExpectedPID:     cmd.Process.Pid,
 		ParentBootNonce: cfg.ParentBootNonce,
 	})
 	if err != nil {
 		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
+		_ = stdoutR.Close()
 		_ = process.Kill(cmd)
 		_ = cmd.Wait()
 		release()
