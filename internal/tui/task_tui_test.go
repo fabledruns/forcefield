@@ -215,6 +215,16 @@ func TestMidStreamCommand_Pause(t *testing.T) {
 	if !m.waiting {
 		t.Errorf("expected m.waiting to be true after /resume")
 	}
+
+	// Cancel and drain the resumed stream so its goroutine does not write to
+	// t.TempDir() during cleanup (RemoveAll "directory not empty").
+	if m.cancelStream != nil {
+		m.cancelStream(context.Canceled)
+	}
+	if m.stream != nil {
+		for range m.stream {
+		}
+	}
 }
 
 func TestMidStreamCommand_TaskInspection(t *testing.T) {
