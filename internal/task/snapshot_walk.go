@@ -520,8 +520,20 @@ func (w *WorkspaceWalker) Walk(ctx context.Context, workspaceRoot string) (*Walk
 				var targetAbs string
 				if filepath.IsAbs(rawTarget) {
 					targetAbs = filepath.Clean(rawTarget)
+					if resolved, err := filepath.EvalSymlinks(targetAbs); err == nil {
+						targetAbs = resolved
+					} else if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(targetAbs)); err == nil {
+						targetAbs = filepath.Join(resolvedDir, filepath.Base(targetAbs))
+					}
 				} else {
-					targetAbs = filepath.Clean(filepath.Join(filepath.Dir(path), rawTarget))
+					parentDir := filepath.Dir(path)
+					if resolvedDir, err := filepath.EvalSymlinks(parentDir); err == nil {
+						parentDir = resolvedDir
+					}
+					targetAbs = filepath.Clean(filepath.Join(parentDir, rawTarget))
+					if resolved, err := filepath.EvalSymlinks(targetAbs); err == nil {
+						targetAbs = resolved
+					}
 				}
 				targetRel, tErr := filepath.Rel(rootResolved, targetAbs)
 				if tErr != nil || strings.HasPrefix(targetRel, "..") {
