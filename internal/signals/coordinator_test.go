@@ -283,3 +283,86 @@ func TestCoordinator_ConcurrentTriggers_ZeroRace(t *testing.T) {
 		t.Fatalf("unexpected state after concurrent triggers: %v", finalState)
 	}
 }
+
+func TestCoordinator_EmergencyHookDeregistration_PreservesOtherHooks(t *testing.T) {
+	customSig := make(chan os.Signal, 2)
+	coord := NewCoordinator(
+		context.Background(),
+		WithSignalChannel(customSig),
+		WithGracePeriod(50*time.Millisecond),
+		WithEmergencyAction(func(code int) {}),
+	)
+	defer coord.Close()
+
+	var hook0Ran, hook1Ran, hook2Ran atomic.Bool
+
+	unreg0 := coord.RegisterEmergencyHook(func() { hook0Ran.Store(true) })
+	_ = unreg0
+	unreg1 := coord.RegisterEmergencyHook(func() { hook1Ran.Store(true) })
+	unreg2 := coord.RegisterEmergencyHook(func() { hook2Ran.Store(true) })
+	_ = unreg2
+
+	// Deregister hook 1 ONLY
+	unreg1()
+
+	// Trigger first interrupt (Pausing)
+	coord.Trigger(os.Interrupt)
+	// Wait for grace period to expire -> triggers emergency escalation
+	time.Sleep(100 * time.Millisecond)
+
+	if !hook0Ran.Load() {
+		t.Errorf("CORRUPTION: hook 0 was mistakenly deregistered/deleted when hook 1 was deregistered!")
+	}
+	if hook1Ran.Load() {
+		t.Errorf("hook 1 executed despite being deregistered")
+	}
+	if !hook2Ran.Load() {
+		t.Errorf("hook 2 was not executed")
+	}
+}
+
+func TestCoordinator_Close_CancelsContext(t *testing.T) {
+	customSig := make(chan os.Signal, 2)
+	coord := NewCoordinator(
+		context.Background(),
+		WithSignalChannel(customSig),
+	)
+	ctx := coord.Context()
+	if err := coord.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected coordinator context to be cancelled after Close()")
+	}
+}
+
+func TestCoordinator_EmergencyHook_NoDeadlockOnReentry(t *testing.T) {
+	customSig := make(chan os.Signal, 2)
+	hookDone := make(chan struct{})
+	coord := NewCoordinator(
+		context.Background(),
+		WithSignalChannel(customSig),
+		WithGracePeriod(5*time.Second),
+		WithDebounceWindow(0),
+		WithEmergencyAction(func(code int) {}),
+	)
+	defer coord.Close()
+
+	coord.RegisterEmergencyHook(func() {
+		// Re-acquiring c.mu inside an emergency hook must not deadlock.
+		unreg := coord.RegisterEmergencyHook(func() {})
+		unreg()
+		close(hookDone)
+	})
+
+	coord.Trigger(os.Interrupt)
+	coord.Trigger(os.Interrupt)
+
+	select {
+	case <-hookDone:
+	case <-time.After(time.Second):
+		t.Fatal("emergency hook deadlocked re-entering coordinator mutex")
+	}
+}

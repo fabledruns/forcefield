@@ -28,8 +28,9 @@ type Coordinator struct {
 	sigChan        chan os.Signal
 	customSigChan  bool
 
-	gracefulHooks  []func()
-	emergencyHooks []func()
+	nextHookID     uint64
+	gracefulHooks  []hookEntry
+	emergencyHooks []hookEntry
 
 	emergencyAction func(code int)
 	stderr          io.Writer
@@ -79,6 +80,11 @@ func (c *Coordinator) State() SignalState {
 	return SignalState(atomic.LoadInt32(&c.state))
 }
 
+type hookEntry struct {
+	id uint64
+	fn func()
+}
+
 // RegisterGracefulHook registers a callback executed when the first interrupt arrives.
 // It returns an idempotent function that unregisters the hook.
 func (c *Coordinator) RegisterGracefulHook(fn func()) func() {
@@ -87,7 +93,9 @@ func (c *Coordinator) RegisterGracefulHook(fn func()) func() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gracefulHooks = append(c.gracefulHooks, fn)
+	c.nextHookID++
+	id := c.nextHookID
+	c.gracefulHooks = append(c.gracefulHooks, hookEntry{id: id, fn: fn})
 
 	var once sync.Once
 	return func() {
@@ -95,9 +103,7 @@ func (c *Coordinator) RegisterGracefulHook(fn func()) func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			for i, h := range c.gracefulHooks {
-				// Compare function pointers via reflection or slice index
-				// Simple slice filtering:
-				if &c.gracefulHooks[i] == &h {
+				if h.id == id {
 					c.gracefulHooks = append(c.gracefulHooks[:i], c.gracefulHooks[i+1:]...)
 					break
 				}
@@ -115,16 +121,20 @@ func (c *Coordinator) RegisterEmergencyHook(fn func()) func() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.emergencyHooks = append(c.emergencyHooks, fn)
+	c.nextHookID++
+	id := c.nextHookID
+	c.emergencyHooks = append(c.emergencyHooks, hookEntry{id: id, fn: fn})
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			for i := range c.emergencyHooks {
-				c.emergencyHooks = append(c.emergencyHooks[:i], c.emergencyHooks[i+1:]...)
-				break
+			for i, h := range c.emergencyHooks {
+				if h.id == id {
+					c.emergencyHooks = append(c.emergencyHooks[:i], c.emergencyHooks[i+1:]...)
+					break
+				}
 			}
 		})
 	}
@@ -134,7 +144,6 @@ func (c *Coordinator) RegisterEmergencyHook(fn func()) func() {
 // Returns the resulting SignalState.
 func (c *Coordinator) Trigger(sig os.Signal) SignalState {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	currentState := SignalState(atomic.LoadInt32(&c.state))
 	switch currentState {
@@ -150,16 +159,18 @@ func (c *Coordinator) Trigger(sig os.Signal) SignalState {
 		c.graceTimer = time.AfterFunc(c.gracePeriod, c.onGraceTimeout)
 
 		// Execute graceful callbacks
-		for _, fn := range c.gracefulHooks {
-			if fn != nil {
-				go fn()
+		for _, h := range c.gracefulHooks {
+			if h.fn != nil {
+				go h.fn()
 			}
 		}
+		c.mu.Unlock()
 		return StatePausing
 
 	case StatePausing:
 		// Debounce check: if duplicate signal arrived within debounceWindow, ignore it
 		if c.debounceWindow > 0 && time.Since(c.firstSigTime) < c.debounceWindow {
+			c.mu.Unlock()
 			return StatePausing
 		}
 
@@ -175,40 +186,51 @@ func (c *Coordinator) Trigger(sig os.Signal) SignalState {
 
 	case StateAborting, StateCompleted:
 		// Terminal states: ignore subsequent signals
+		c.mu.Unlock()
 		return currentState
 	}
 
+	c.mu.Unlock()
 	return currentState
 }
 
 // onGraceTimeout is called when the 5.0-second grace timer expires.
 func (c *Coordinator) onGraceTimeout() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	if SignalState(atomic.LoadInt32(&c.state)) == StatePausing {
 		atomic.StoreInt32(&c.state, int32(StateAborting))
 		c.escalateEmergencyLocked(task.ExitTerminal, "graceful shutdown grace period expired; forcing immediate shutdown")
+		return
 	}
+	c.mu.Unlock()
 }
 
-// escalateEmergencyLocked executes emergency escalation while holding c.mu.
+// escalateEmergencyLocked snapshots emergency escalation state under c.mu,
+// releases c.mu, and invokes hooks, stderr output, and emergencyAction without
+// holding the mutex. Callers must hold c.mu and must not unlock it after return.
 func (c *Coordinator) escalateEmergencyLocked(exitCode int, reason string) {
+	hooks := make([]hookEntry, len(c.emergencyHooks))
+	copy(hooks, c.emergencyHooks)
+	stderr := c.stderr
+	action := c.emergencyAction
+	c.mu.Unlock()
+
 	// Execute emergency hooks in reverse order of registration
-	for i := len(c.emergencyHooks) - 1; i >= 0; i-- {
-		if fn := c.emergencyHooks[i]; fn != nil {
+	for i := len(hooks) - 1; i >= 0; i-- {
+		if fn := hooks[i].fn; fn != nil {
 			fn()
 		}
 	}
 
 	// Output minimal diagnostic
-	if c.stderr != nil {
-		fmt.Fprintf(c.stderr, "\nEmergency escalation: %s.\n", reason)
+	if stderr != nil {
+		fmt.Fprintf(stderr, "\nEmergency escalation: %s.\n", reason)
 	}
 
 	// Invoke emergency action (os.Exit in production, mock in tests)
-	if c.emergencyAction != nil {
-		c.emergencyAction(exitCode)
+	if action != nil {
+		action(exitCode)
 	}
 }
 
@@ -236,6 +258,10 @@ func (c *Coordinator) Close() error {
 	if c.platformCleanup != nil {
 		c.platformCleanup()
 		c.platformCleanup = nil
+	}
+
+	if c.cancel != nil {
+		c.cancel(nil)
 	}
 
 	close(c.doneCh)
