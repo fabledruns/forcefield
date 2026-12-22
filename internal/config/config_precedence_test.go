@@ -88,6 +88,9 @@ func TestPath_Precedence_WorkspaceConfig(t *testing.T) {
 	_ = os.MkdirAll(cfgDir, 0o755)
 	want := filepath.Join(cfgDir, "config.yaml")
 	_ = os.WriteFile(want, []byte("model:\n  provider: ws\n  name: m\n"), 0o644)
+	if resolved, err := filepath.EvalSymlinks(want); err == nil {
+		want = resolved
+	}
 
 	p, err := Path()
 	if err != nil {
@@ -107,6 +110,9 @@ func TestPath_Precedence_NestedWorkspaceDiscovery(t *testing.T) {
 	_ = os.MkdirAll(cfgDir, 0o755)
 	want := filepath.Join(cfgDir, "config.yaml")
 	_ = os.WriteFile(want, []byte("model:\n  provider: root\n  name: m\n"), 0o644)
+	if resolved, err := filepath.EvalSymlinks(want); err == nil {
+		want = resolved
+	}
 
 	// Deeply nested subfolder
 	nestedSubDir := filepath.Join(wsRoot, "pkg", "sub", "deep")
