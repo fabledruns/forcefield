@@ -367,7 +367,14 @@ func TestSlotGuard_SharedAcrossCloneForRunAndSerializesNP1(t *testing.T) {
 	if loadHits != 0 {
 		t.Fatalf("SlotGuard must never call POST /load or /unload, saw %d hits", loadHits)
 	}
+	// The final stream's Done event can be observed slightly before its
+	// goroutine runs defer gate.release(), so wait briefly for InFlight to hit 0.
 	stats := root.SlotStats()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for stats.InFlight != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		stats = root.SlotStats()
+	}
 	if stats.Admitted != workers || stats.Waits == 0 || stats.InFlight != 0 {
 		t.Fatalf("unexpected SlotStats: %+v", stats)
 	}
