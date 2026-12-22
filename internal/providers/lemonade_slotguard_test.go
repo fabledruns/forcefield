@@ -220,20 +220,24 @@ func (s *slotGuardTestServer) handleChat(w http.ResponseWriter, r *http.Request)
 	default:
 	}
 
-	defer func() {
-		s.mu.Lock()
-		s.inFlightChats--
-		if markBusy {
-			if mdl, ok := s.models[modelName]; ok {
-				mdl.IsBusy = false
+	var releaseOnce sync.Once
+	releaseInFlight := func() {
+		releaseOnce.Do(func() {
+			s.mu.Lock()
+			s.inFlightChats--
+			if markBusy {
+				if mdl, ok := s.models[modelName]; ok {
+					mdl.IsBusy = false
+				}
 			}
-		}
-		s.mu.Unlock()
-		select {
-		case s.chatFinishedCh <- modelName:
-		default:
-		}
-	}()
+			s.mu.Unlock()
+			select {
+			case s.chatFinishedCh <- modelName:
+			default:
+			}
+		})
+	}
+	defer releaseInFlight()
 
 	if failStatus != 0 {
 		w.WriteHeader(failStatus)
@@ -286,6 +290,10 @@ func (s *slotGuardTestServer) handleChat(w http.ResponseWriter, r *http.Request)
 
 	fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n")
 	fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
+	// Release the test server's in-flight marker before flushing [DONE] so a
+	// client admitted immediately after observing [DONE] cannot race with this
+	// handler goroutine's deferred decrement.
+	releaseInFlight()
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
