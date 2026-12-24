@@ -4,9 +4,9 @@ All notable changes to Forcefield. Dates are release publication dates (UTC). Ea
 
 The format follows Keep a Changelog; versioning follows the project's published `vX.Y.Z` tags (no prerelease suffixes since v1.1.0).
 
-## [Unreleased]
+## [v1.8.0] - 2026-12-24
 
-Changes since `v1.7.0` on `main` (target: `v1.8.0`):
+[ v1.8.0 ]: https://github.com/fabledruns/forcefield/compare/v1.7.0...v1.8.0
 
 ### Added
 
