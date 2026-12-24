@@ -5,17 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"forcefield/internal/config"
 	"forcefield/internal/orchevents"
+	"forcefield/internal/process"
 	"forcefield/internal/providers"
 	"forcefield/internal/recovery"
 	"forcefield/internal/runtime"
 	"forcefield/internal/session"
+	"forcefield/internal/signals"
+	"forcefield/internal/task"
 
 	"github.com/spf13/cobra"
 )
@@ -37,7 +38,7 @@ var runtimeRun = func(ctx context.Context, msgs []providers.Message) (providers.
 		return providers.Response{}, "", nil, err
 	}
 	defer func() { _ = rt.Close() }()
-	return runHeadlessSession(ctx, rt, msgs)
+	return runHeadlessSession(ctx, rt, msgs, runCmdTask)
 }
 
 // runtimeNew is a package var so tests can inject a fake runtime for
@@ -48,6 +49,7 @@ var runtimeNew = runtime.New
 // Package vars (like agentFlag) so Args validation and tests observe them.
 var resumeSessionID string
 var resumeMaxTurns int
+var runCmdTask string
 
 // osExit, resumeRunner, and newEventWriter are seams so tests can
 // observe exit codes, stub the resume path, and inject event-log faults
@@ -94,12 +96,14 @@ func runCommand(args []string) error {
 	// request, tool execution, and shell processes through the same
 	// context chain the TUI uses, instead of killing the process
 	// mid-write with a half-persisted session.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	sigCoord := signals.NewCoordinator(context.Background())
+	defer func() { _ = sigCoord.Close() }()
+	sigCoord.RegisterEmergencyHook(process.KillAll)
+	ctx := sigCoord.Context()
 
 	// Headless resume: continue a persisted session without the TUI.
 	if resumeSessionID != "" {
-		code, err := resumeRunner(ctx, resumeSessionID, resumeMaxTurns)
+		code, err := resumeRunner(ctx, resumeSessionID, resumeMaxTurns, runCmdTask)
 		if err == nil {
 			return nil
 		}
@@ -126,7 +130,7 @@ func runCommand(args []string) error {
 		}
 		response, status, warns, err := runHeadlessSession(ctx, rt, []providers.Message{
 			{Role: providers.UserRole, Content: task},
-		})
+		}, runCmdTask)
 		if err != nil {
 			return mapRunError(err)
 		}
@@ -197,7 +201,7 @@ func mapRunError(err error) error {
 // fails the run through the same session-save gate the resume path
 // applies, and a verified completion whose event log could not be
 // written downgrades to unverified (exit 5) with the reason on stderr.
-func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []providers.Message) (providers.Response, runtime.Status, []string, error) {
+func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []providers.Message, taskID ...string) (providers.Response, runtime.Status, []string, error) {
 	if len(msgs) == 0 {
 		return providers.Response{}, "", nil, errors.New("no task given")
 	}
@@ -209,6 +213,9 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 	sess := session.New()
 	if agentFlag != "" {
 		sess.Agent = agentFlag
+	}
+	if len(taskID) > 0 && strings.TrimSpace(taskID[0]) != "" {
+		sess.TaskID = strings.TrimSpace(taskID[0])
 	}
 	taskChars := 0
 	for _, m := range msgs {
@@ -243,10 +250,22 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 
 	startSlotStats, hasSlotStats := rt.ProviderSlotStats()
 	start := time.Now()
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	if evw != nil && evw.RunID() != "" {
 		runCtx = runtime.WithExecutionID(runCtx, evw.RunID())
+	}
+	if sess.TaskID != "" {
+		store, err := taskStoreResolver()
+		if err != nil {
+			return providers.Response{}, "", warns, err
+		}
+		runCtx = runtime.WithTaskBinding(runCtx, runtime.TaskBinding{
+			TaskID:       sess.TaskID,
+			SessionID:    sess.ID,
+			Store:        store,
+			WorkspaceDir: rt.WorkspaceRoot(),
+		})
 	}
 	events, err := rt.StreamChat(runCtx, sess.ProviderMessages())
 	if err != nil {
@@ -268,7 +287,7 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 		return providers.Response{}, "", warns, err
 	}
 	driver := recovery.NewDriver(sess)
-	driver.OnPersistFailure(cancel)
+	driver.OnPersistFailure(func() { cancel(nil) })
 	for ev := range events {
 		driver.HandleEvent(ev)
 		if mapped, ok := mapRunEvent(ev); ok {
@@ -360,9 +379,15 @@ func runHeadlessSession(ctx context.Context, rt *runtime.Runtime, msgs []provide
 	exitCode := recovery.ExitUnverified
 	switch {
 	case err != nil:
-		exitCode = 1
+		if task.IsPauseRequested(ctx, err) {
+			exitCode = recovery.ExitPaused
+		} else {
+			exitCode = 1
+		}
 	case status == runtime.StatusVerified:
 		exitCode = 0
+	case status == runtime.StatusBlocked:
+		exitCode = recovery.ExitNeedsHuman
 	}
 	final := orchevents.Event{
 		Type:       finalType,
@@ -499,7 +524,7 @@ func mapToolTerminal(result *runtime.ToolResult, terminal orchevents.Type) (orch
 // response is already printed), otherwise the error describes the
 // outcome for stderr. Code 1 marks setup failures (bad flags, unreadable
 // session/config); codes 2-4 are run outcomes. It never restarts itself.
-func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, error) {
+func runResumeSession(ctx context.Context, resumeID string, maxTurns int, taskID ...string) (int, error) {
 	if maxTurns < 0 {
 		return 1, fmt.Errorf("invalid --max-turns %d: must be >= 0 (0 keeps the configured bound)", maxTurns)
 	}
@@ -515,6 +540,10 @@ func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, 
 	// CLI --agent wins over the resumed session, mirroring ff/ff chat.
 	if agentFlag != "" {
 		sess.Agent = agentFlag
+		_ = sess.Save()
+	}
+	if len(taskID) > 0 && strings.TrimSpace(taskID[0]) != "" && sess.TaskID == "" {
+		sess.TaskID = strings.TrimSpace(taskID[0])
 		_ = sess.Save()
 	}
 
@@ -556,14 +585,26 @@ func runResumeSession(ctx context.Context, resumeID string, maxTurns int) (int, 
 	// next cancellation check without starting new tools) instead of
 	// letting execution advance against a stale file. Signal teardown
 	// still propagates through the parent context.
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if sess.TaskID != "" {
+		store, err := taskStoreResolver()
+		if err != nil {
+			return 1, err
+		}
+		runCtx = runtime.WithTaskBinding(runCtx, runtime.TaskBinding{
+			TaskID:       sess.TaskID,
+			SessionID:    sess.ID,
+			Store:        store,
+			WorkspaceDir: rt.WorkspaceRoot(),
+		})
+	}
 	events, err := rt.StreamChat(runCtx, sess.ProviderMessages())
 	if err != nil {
 		return 1, err
 	}
 	driver := recovery.NewDriver(sess)
-	driver.OnPersistFailure(cancel)
+	driver.OnPersistFailure(func() { cancel(nil) })
 	for event := range events {
 		driver.HandleEvent(event)
 	}
@@ -623,7 +664,7 @@ func finishResumeSession(sess *session.Session, driver *recovery.Driver, resumeI
 // manual retry) may legitimately continue it.
 func settleSupervisorEpisode(sess *session.Session, code int) {
 	switch code {
-	case recovery.ExitOK, recovery.ExitTerminal, recovery.ExitNeedsHuman, recovery.ExitUnverified:
+	case recovery.ExitOK, recovery.ExitTerminal, recovery.ExitNeedsHuman, recovery.ExitUnverified, recovery.ExitPaused:
 		recovery.ClearSupervisor(sess)
 	}
 }
@@ -674,6 +715,12 @@ func init() {
 		"max-turns",
 		0,
 		"cap model-turn iterations for this run (0 keeps the configured bound)",
+	)
+	runCmd.Flags().StringVar(
+		&runCmdTask,
+		"task",
+		"",
+		"bind run to a persistent task ID",
 	)
 	rootCmd.AddCommand(runCmd)
 }

@@ -10,6 +10,7 @@ import (
 	"forcefield/internal/recovery"
 	"forcefield/internal/runtime"
 	"forcefield/internal/session"
+	"forcefield/internal/task"
 )
 
 // stopStream tears down the active stream: it cancels the runtime context
@@ -24,8 +25,12 @@ import (
 // was retired (and are therefore dropped), so the session stays
 // replayable and the user can continue or resume.
 func (m *model) stopStream(savePartial bool) {
+	m.stopStreamWithCause(nil, savePartial)
+}
+
+func (m *model) stopStreamWithCause(cause error, savePartial bool) {
 	if m.cancelStream != nil {
-		m.cancelStream()
+		m.cancelStream(cause)
 		m.cancelStream = nil
 	}
 	m.streamGen++
@@ -152,12 +157,17 @@ func (m *model) cancelActiveRun() {
 	if !m.runActive() {
 		return
 	}
-	m.stopStream(true)
+	m.stopStreamWithCause(task.ErrPauseRequested, true)
 	m.permissionPrompt = nil
 	m.picker = nil
 	m.selectPicker = nil
-	m.entries = append(m.entries, chatEntry{Role: roleSystem, Content: "Run cancelled."})
-	m.setNotice(statusWarn, "Run cancelled.")
+	if m.session != nil && m.session.TaskID != "" {
+		m.entries = append(m.entries, chatEntry{Role: roleSystem, Content: "Task paused by operator (Ctrl+C again to abort)."})
+		m.setNotice(statusWarn, "Task paused (Ctrl+C again to abort)")
+	} else {
+		m.entries = append(m.entries, chatEntry{Role: roleSystem, Content: "Run cancelled (Ctrl+C again to abort)."})
+		m.setNotice(statusWarn, "Run cancelled (Ctrl+C again to abort)")
+	}
 	m.refreshTranscript()
 }
 

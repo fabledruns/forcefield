@@ -426,5 +426,8 @@ func newDefaultFactories() *FactoryRegistry {
 	r.MustRegister("opencode-go", func(spec Spec) (ModelProvider, error) {
 		return NewOpenCodeGo(spec)
 	})
+	r.MustRegister("nebius", func(spec Spec) (ModelProvider, error) {
+		return NewNebiusProvider(spec), nil
+	})
 	return r
 }

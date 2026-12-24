@@ -6,6 +6,7 @@ import (
 
 	"forcefield/internal/providers"
 	"forcefield/internal/runtime"
+	"forcefield/internal/task"
 )
 
 // Exit codes: the Phase 0 recovery contract for resumable headless runs.
@@ -34,6 +35,13 @@ const (
 	// operating system must not report success. Needs human review;
 	// never auto-restarted.
 	ExitUnverified = 5
+	// ExitYieldedBudget indicates that a bounded run yielded cleanly on turn,
+	// iteration, or token budget (RunYieldedBudget). A supervisor or operator
+	// may inspect whether macro budgets permit a continuation run. Never auto-restarted.
+	ExitYieldedBudget = 6
+	// ExitPaused indicates a graceful pause requested by an operator (/pause command
+	// or SIGINT pause trap). A supervisor must halt and never auto-restart on ExitPaused.
+	ExitPaused = 7
 )
 
 // RetryableForSupervisor reports whether an exit code permits an
@@ -90,6 +98,9 @@ func Classify(eventType runtime.EventType, err error, stats Stats, status runtim
 			return ExitOK
 		}
 		return ExitUnverified
+	}
+	if task.IsPauseRequested(nil, err) {
+		return ExitPaused
 	}
 	if eventType == runtime.EventCancelled {
 		return ExitNeedsHuman

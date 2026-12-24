@@ -187,6 +187,11 @@ func EnsureWithinWorkspace(workspace, path string) (string, error) {
 		}
 		return resolved, nil
 	}
+	if info, lerr := os.Lstat(abs); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s is a dangling symlink", ErrInvalidDir, abs)
+	} else if lerr != nil && !os.IsNotExist(lerr) {
+		return "", fmt.Errorf("%w: %s (%v)", ErrInvalidDir, abs, lerr)
+	}
 	// Not existent: walk existing ancestors to catch symlink escapes.
 	cur := abs
 	for {
@@ -199,7 +204,7 @@ func EnsureWithinWorkspace(workspace, path string) (string, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			continue
+			return "", fmt.Errorf("%w: %s (%v)", ErrInvalidDir, cur, err)
 		}
 		resolvedParent, err := EvalLinks(cur)
 		if err != nil {
@@ -244,6 +249,13 @@ func resolveJunctions(clean string) (string, error) {
 	return "", fmt.Errorf("too many links resolving %s", clean)
 }
 
+// stripNTPrefix removes the Windows NT object-manager prefix ("\??\") that
+// os.Readlink can return for NTFS junctions and mount points so workspace
+// containment compares ordinary drive paths.
+func stripNTPrefix(p string) string {
+	return strings.TrimPrefix(p, `\??\`)
+}
+
 // firstJunctionTarget scans existing path prefixes leftmost-first and
 // returns the first Readlink hit spliced with its remainder. Plain
 // symlinks never reach here (the standard resolver already handled
@@ -273,6 +285,7 @@ func firstJunctionTarget(clean string) (target, rest string, ok bool) {
 		if err != nil {
 			continue
 		}
+		link = stripNTPrefix(link)
 		if !filepath.IsAbs(link) && !isAbsLike(link) {
 			link = filepath.Join(filepath.Dir(prefix), link)
 		}

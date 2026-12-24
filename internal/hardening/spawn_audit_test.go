@@ -41,6 +41,7 @@ var allowedSpawnSites = map[string]bool{
 	"internal/process/run.go":                 true,
 	"internal/process/process_windows.go":     true,
 	"internal/tools/web/scrapling/client.go":  true,
+	"internal/worker/launcher.go":             true,
 }
 
 // allowedDevSpawnSites lists non-test files that construct child

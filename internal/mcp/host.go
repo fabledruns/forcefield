@@ -134,7 +134,6 @@ type server struct {
 	release process.ReleaseFunc
 	stdin   io.WriteCloser
 	stdoutR io.ReadCloser
-	stderrR io.ReadCloser
 
 	transport *Transport
 	client    *Client
@@ -419,6 +418,10 @@ func (s *server) start(parent context.Context, workspace string) error {
 		adapters = append(adapters, t)
 	}
 	s.mu.Lock()
+	if s.state == stateClosing || s.state == stateClosed {
+		s.mu.Unlock()
+		return fail(fmt.Errorf("mcp: server %q startup aborted: closing: %w", s.key, ErrClosed))
+	}
 	s.adapters = adapters
 	s.dir = dir
 	s.state = stateReady
@@ -607,6 +610,7 @@ func (s *server) spawn(exe, dir string, env []string) error {
 	// the explicit tree-termination lifecycle below (which kills the whole
 	// group/job, not just the direct child).
 	process.Configure(cmd)
+	cmd.WaitDelay = hostTerminateWait
 	cmd.Dir = dir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
@@ -618,26 +622,25 @@ func (s *server) spawn(exe, dir string, env []string) error {
 		_ = stdin.Close()
 		return fmt.Errorf("mcp: server %q stdout pipe: %v: %w", s.key, err, ErrTransport)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("mcp: server %q stderr pipe: %v: %w", s.key, err, ErrTransport)
-	}
-	if err := cmd.Start(); err != nil {
+	// Assign a bounded io.Writer directly to cmd.Stderr instead of StderrPipe
+	// so os/exec's cmd.Wait() drains every byte written before exit without
+	// racing a separate pipe reader goroutine.
+	cmd.Stderr = serverStderrWriter{s: s}
+	if err := process.Start(cmd); err != nil {
 		_ = stdin.Close()
 		return fmt.Errorf("mcp: server %q start: %v: %w", s.key, scrubbedStartError(err), ErrTransport)
 	}
+	trackRelease := process.Track(cmd)
+	release := process.DefaultSupervisor().Track(cmd, trackRelease, stdin)
 	s.mu.Lock()
 	s.cmd = cmd
-	s.release = process.Track(cmd)
+	s.release = release
 	s.stdin = stdin
 	s.stdoutR = stdout
-	s.stderrR = stderr
 	s.exitedCh = make(chan struct{})
 	s.pumpDone = make(chan struct{})
 	s.mu.Unlock()
 	go s.watch()
-	go s.pumpStderr()
 	return nil
 }
 
@@ -657,6 +660,7 @@ func scrubbedStartError(err error) error {
 // re-initialization, ever.
 func (s *server) watch() {
 	err := s.cmd.Wait()
+	close(s.pumpDone)
 	code := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -668,6 +672,8 @@ func (s *server) watch() {
 	s.mu.Lock()
 	s.exited = true
 	s.exitCode = code
+	release := s.release
+	s.release = nil
 	closing := s.state == stateClosing || s.state == stateClosed
 	if !closing && s.state != stateFailed {
 		s.state = stateFailed
@@ -680,6 +686,9 @@ func (s *server) watch() {
 	}
 	close(s.exitedCh)
 	s.mu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 // StderrTail returns the scrubbed tail of captured stderr.
@@ -695,32 +704,58 @@ func (s *server) stderrTailLocked() string {
 	return string(s.stderr)
 }
 
-// pumpStderr drains the stderr pipe into the bounded ring until EOF or
-// Close. It is the reason a chatty server can never wedge the stdout
-// transport by filling the stderr pipe buffer.
-func (s *server) pumpStderr() {
-	defer close(s.pumpDone)
-	buf := make([]byte, 4096)
-	for {
-		s.mu.Lock()
-		r := s.stderrR
-		s.mu.Unlock()
-		if r == nil {
-			return
+type serverStderrWriter struct {
+	s *server
+}
+
+func (w serverStderrWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.s.stderrMu.Lock()
+	if len(p) >= maxStderrBytes {
+		tail := p[len(p)-maxStderrBytes:]
+		if cap(w.s.stderr) < maxStderrBytes {
+			w.s.stderr = make([]byte, maxStderrBytes)
+		} else {
+			w.s.stderr = w.s.stderr[:maxStderrBytes]
 		}
-		n, err := r.Read(buf)
-		if n > 0 {
-			s.stderrMu.Lock()
-			s.stderr = append(s.stderr, buf[:n]...)
-			if len(s.stderr) > maxStderrBytes {
-				s.stderr = append([]byte(nil), s.stderr[len(s.stderr)-maxStderrBytes:]...)
+		copy(w.s.stderr, tail)
+	} else {
+		overflow := len(w.s.stderr) + len(p) - maxStderrBytes
+		if overflow > 0 {
+			keep := len(w.s.stderr) - overflow
+			if cap(w.s.stderr) < maxStderrBytes {
+				buf := make([]byte, maxStderrBytes)
+				copy(buf, w.s.stderr[overflow:])
+				copy(buf[keep:], p)
+				w.s.stderr = buf
+			} else {
+				copy(w.s.stderr, w.s.stderr[overflow:])
+				w.s.stderr = w.s.stderr[:keep]
+				w.s.stderr = append(w.s.stderr, p...)
 			}
-			s.stderrMu.Unlock()
-		}
-		if err != nil {
-			return
+		} else {
+			newLen := len(w.s.stderr) + len(p)
+			if newLen > cap(w.s.stderr) {
+				bufCap := cap(w.s.stderr) * 2
+				if bufCap < newLen {
+					bufCap = newLen
+				}
+				if bufCap > maxStderrBytes {
+					bufCap = maxStderrBytes
+				}
+				buf := make([]byte, newLen, bufCap)
+				copy(buf, w.s.stderr)
+				copy(buf[len(w.s.stderr):], p)
+				w.s.stderr = buf
+			} else {
+				w.s.stderr = append(w.s.stderr, p...)
+			}
 		}
 	}
+	w.s.stderrMu.Unlock()
+	return len(p), nil
 }
 
 // shutdown runs the deterministic teardown sequence shared by normal
@@ -794,9 +829,7 @@ func (s *server) shutdown(failed bool) {
 	release := s.release
 	s.release = nil
 	stdoutR := s.stdoutR
-	stderrR := s.stderrR
 	s.stdoutR = nil
-	s.stderrR = nil
 	tr := s.transport
 	s.mu.Unlock()
 	if release != nil {
@@ -806,9 +839,6 @@ func (s *server) shutdown(failed bool) {
 	// closed pipes, and both joins are bounded below.
 	if stdoutR != nil {
 		_ = stdoutR.Close()
-	}
-	if stderrR != nil {
-		_ = stderrR.Close()
 	}
 	if tr != nil {
 		waitChan(tr.Done(), hostTerminateWait)

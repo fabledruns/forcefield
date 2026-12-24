@@ -44,6 +44,12 @@ var staticTypeCapabilities = map[string]Capabilities{
 		Reasoning:       true,
 		MaxOutputTokens: 4096,
 	},
+	"nebius": {
+		Streaming:       true,
+		ToolCalling:     true,
+		Reasoning:       true,
+		MaxOutputTokens: 4096,
+	},
 	"anthropic": {
 		Streaming:         true,
 		ToolCalling:       true,
@@ -332,6 +338,19 @@ var Catalog = []Preset{
 		Models: []ModelInfo{
 			{Name: "Llama 3.3 70B Turbo", ID: "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
 		},
+	},
+	{
+		ID:           "nebius",
+		Name:         "Nebius Token Factory",
+		Description:  "Hosted models served by Nebius Token Factory.",
+		Type:         "openai-compatible",
+		BaseURL:      DefaultNebiusBaseURL,
+		AuthEnvVar:   DefaultNebiusAuthEnvVar,
+		Auth:         AuthRequired,
+		Scope:        ScopeCloud,
+		Capabilities: staticTypeCapabilities["openai-compatible"],
+		// No hardcoded fallback models: dynamic model discovery (GET /v1/models)
+		// is the source of truth. The active model remains selectable before discovery lands.
 	},
 	{
 		ID:           "opencode-zen",

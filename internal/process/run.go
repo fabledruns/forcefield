@@ -19,15 +19,21 @@ var terminateGracePeriod = 5 * time.Second
 // period. See docs/Recovery.md. Stdio wiring is the caller's; nil ctx
 // behaves like a live one.
 func Run(ctx context.Context, exe string, args []string, stdout, stderr io.Writer, stdin io.Reader) (int, error) {
+	return RunDir(ctx, "", exe, args, stdout, stderr, stdin)
+}
+
+// RunDir starts exe in dir and supervises its whole process tree until it exits.
+func RunDir(ctx context.Context, dir string, exe string, args []string, stdout, stderr io.Writer, stdin io.Reader) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.Command(exe, args...)
+	cmd.Dir = dir
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Stdin = stdin
 	Configure(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := Start(cmd); err != nil {
 		return 0, err
 	}
 	release := Track(cmd)

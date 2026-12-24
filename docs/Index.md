@@ -15,6 +15,7 @@ You can find the index of the contents in this file.
 | [Lemonade](Lemonade.md)              | AMD Lemonade local inference integration, `SlotGuard` concurrency coordinator, diagnostics, and benchmark demo. |
 | [Benchmarks](Benchmarks.md)        | How to measure Forcefield with the standalone HPOV suite, and where its methodology lives. |
 | [Orchestration Testing](OrchestrationTesting.md) | Adversarial test suite for the multi-agent orchestration layer: invariants, discovered defects, mutation evidence, and the current test inventory. |
+| [Babbage Specification](../BABBAGE_SPECIFICATION.md) | Persistent task controller architecture: DAG lifecycle, tiered execution leases, failure recovery, and adaptive plan repair. |
 
 ## Packages
 
@@ -32,6 +33,8 @@ You can find the index of the contents in this file.
 | [Tools](Tools.md)         | `tools`     | Defines the tool framework, including tool registration, execution, and built-in tool implementations.          |
 | [MCP](MCP.md)             | `mcp`       | Exposes local MCP servers as ordinary tools: configuration, trust model, lifecycle, and doctor status.          |
 | [TUI](TUI.md)             | `tui`       | Provides the interactive terminal interface built with Bubble Tea for chatting with Forcefield.                 |
+| [Task](../BABBAGE_SPECIFICATION.md) | `internal/task` | Persistent task controller (Babbage): task persistence, DAG validation, tiered execution leases, and adaptive plan repair. |
+| [Swarm](OrchestrationTesting.md) | `internal/swarm` | Native swarm orchestration layer: multi-agent DAG decomposition, 3-tier advisory locking, concurrent execution, heartbeat tracking, and crash recovery. |
 
 ## Installation
 

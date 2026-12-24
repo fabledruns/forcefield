@@ -7,9 +7,11 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -321,14 +323,18 @@ type Config struct {
 }
 
 // WebConfig configures web search, retrieval, and extraction tools.
+// API keys are never persisted to config.yaml; use BraveAPIKeyEnv /
+// TavilyAPIKeyEnv to reference environment variables instead.
 type WebConfig struct {
-	SearchProvider string   `yaml:"search_provider,omitempty"`
-	SearXNGBaseURL string   `yaml:"searxng_base_url,omitempty"`
-	BraveAPIKey    string   `yaml:"brave_api_key,omitempty"`
-	TavilyAPIKey   string   `yaml:"tavily_api_key,omitempty"`
-	DefaultBackend string   `yaml:"default_backend,omitempty"`
-	AllowedDomains []string `yaml:"allowed_domains,omitempty"`
-	BlockedDomains []string `yaml:"blocked_domains,omitempty"`
+	SearchProvider  string   `yaml:"search_provider,omitempty"`
+	SearXNGBaseURL  string   `yaml:"searxng_base_url,omitempty"`
+	BraveAPIKey     string   `yaml:"-"`
+	BraveAPIKeyEnv  string   `yaml:"brave_api_key_env,omitempty"`
+	TavilyAPIKey    string   `yaml:"-"`
+	TavilyAPIKeyEnv string   `yaml:"tavily_api_key_env,omitempty"`
+	DefaultBackend  string   `yaml:"default_backend,omitempty"`
+	AllowedDomains  []string `yaml:"allowed_domains,omitempty"`
+	BlockedDomains  []string `yaml:"blocked_domains,omitempty"`
 }
 
 const defaultConfigTemplate = `model:
@@ -392,13 +398,19 @@ workspace:
 `
 
 // Dir returns the Forcefield home directory (~/.forcefield), creating it
-// if necessary.
+// if necessary. If $FORCEFIELD_DIR is set, that directory is used instead.
 func Dir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+	var dir string
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		dir = filepath.Clean(env)
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		dir = filepath.Join(home, ".forcefield")
 	}
-	dir := filepath.Join(home, ".forcefield")
+
 	if info, err := os.Stat(dir); err == nil {
 		// Fast path: the directory already exists, so skip the
 		// create+chmod syscalls. Permissions are still repaired when
@@ -427,8 +439,125 @@ func Dir() (string, error) {
 	return dir, nil
 }
 
-// Path returns the path to config.yaml under the Forcefield home directory.
-func Path() (string, error) {
+func normalizePathKey(p string) string {
+	p = strings.TrimPrefix(filepath.Clean(p), `\\?\`)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+func samePathKey(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// findWorkspaceConfig searches upward from the current working directory for a
+// .forcefield/config.yaml file, stopping at the enclosing Git repository root,
+// user home boundary, or temporary directory boundary. Returns the absolute path
+// to the config file if found, or empty string if not found.
+func findWorkspaceConfig() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return ""
+	}
+	realCwd, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		realCwd = abs
+	}
+	realCwd = strings.TrimPrefix(filepath.Clean(realCwd), `\\?\`)
+
+	// Collect home directory candidates to prevent treating ~/.forcefield/config.yaml
+	// as a workspace configuration.
+	homes := make(map[string]bool)
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if absH, err := filepath.Abs(h); err == nil {
+			if realH, err := filepath.EvalSymlinks(absH); err == nil {
+				homes[normalizePathKey(realH)] = true
+			}
+			homes[normalizePathKey(absH)] = true
+		}
+	}
+	if hd, hp := os.Getenv("HOMEDRIVE"), os.Getenv("HOMEPATH"); hd != "" && hp != "" {
+		sysHome := filepath.Join(hd, hp)
+		if absH, err := filepath.Abs(sysHome); err == nil {
+			if realH, err := filepath.EvalSymlinks(absH); err == nil {
+				homes[normalizePathKey(realH)] = true
+			}
+			homes[normalizePathKey(absH)] = true
+		}
+	}
+
+	tempDir := os.TempDir()
+	var realTemp string
+	if absTemp, err := filepath.Abs(tempDir); err == nil {
+		if r, err := filepath.EvalSymlinks(absTemp); err == nil {
+			realTemp = strings.TrimPrefix(filepath.Clean(r), `\\?\`)
+		} else {
+			realTemp = strings.TrimPrefix(filepath.Clean(absTemp), `\\?\`)
+		}
+	}
+	cwdKey := normalizePathKey(realCwd)
+	tempKey := normalizePathKey(realTemp)
+	sep := string(os.PathSeparator)
+	tempPrefix := tempKey
+	if !strings.HasSuffix(tempPrefix, sep) {
+		tempPrefix += sep
+	}
+	inTemp := realTemp != "" && (cwdKey == tempKey || strings.HasPrefix(cwdKey, tempPrefix))
+
+	curr := realCwd
+	for {
+		// Do not treat user home directory as a workspace
+		if homes[normalizePathKey(curr)] {
+			break
+		}
+
+		candidate := filepath.Join(curr, ".forcefield", "config.yaml")
+		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
+			return candidate
+		}
+
+		// Stop if we hit a Git repository boundary after checking this directory.
+		gitMarker := filepath.Join(curr, ".git")
+		if _, err := os.Stat(gitMarker); err == nil {
+			break
+		}
+
+		// Never escape from the temporary directory into enclosing system folders.
+		if inTemp && samePathKey(curr, realTemp) {
+			break
+		}
+
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
+	}
+	return ""
+}
+
+// UserPath returns the user-scoped config.yaml path, ignoring any repo-local
+// .forcefield/config.yaml:
+//  1. $FORCEFIELD_CONFIG
+//  2. $FORCEFIELD_DIR/config.yaml
+//  3. ~/.forcefield/config.yaml
+func UserPath() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_CONFIG")); env != "" {
+		return filepath.Clean(env), nil
+	}
+
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		return filepath.Join(filepath.Clean(env), "config.yaml"), nil
+	}
+
 	dir, err := Dir()
 	if err != nil {
 		return "", err
@@ -436,14 +565,180 @@ func Path() (string, error) {
 	return filepath.Join(dir, "config.yaml"), nil
 }
 
-// Load reads config.yaml, creating it with default contents on first run.
-func Load() (*Config, error) {
-	path, err := Path()
-	if err != nil {
-		return nil, err
+// Path returns the path to config.yaml following the documented precedence:
+//  1. $FORCEFIELD_CONFIG
+//  2. $FORCEFIELD_DIR/config.yaml
+//  3. .forcefield/config.yaml in the current directory or its parent workspace
+//  4. ~/.forcefield/config.yaml
+func Path() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_CONFIG")); env != "" {
+		return filepath.Clean(env), nil
 	}
 
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		return filepath.Join(filepath.Clean(env), "config.yaml"), nil
+	}
+
+	if wsCfg := findWorkspaceConfig(); wsCfg != "" {
+		return wsCfg, nil
+	}
+
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "config.yaml"), nil
+}
+
+// resolveConfigPaths returns the active config path, the user-scoped config
+// path, and whether activePath is a repo-local workspace config.
+func resolveConfigPaths() (activePath, userPath string, isWorkspace bool, err error) {
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_CONFIG")); env != "" {
+		p := filepath.Clean(env)
+		return p, p, false, nil
+	}
+	if env := strings.TrimSpace(os.Getenv("FORCEFIELD_DIR")); env != "" {
+		p := filepath.Join(filepath.Clean(env), "config.yaml")
+		return p, p, false, nil
+	}
+	dir, err := Dir()
+	if err != nil {
+		return "", "", false, err
+	}
+	userPath = filepath.Join(dir, "config.yaml")
+	if wsCfg := findWorkspaceConfig(); wsCfg != "" {
+		if !samePathKey(normalizePathKey(wsCfg), normalizePathKey(userPath)) {
+			return wsCfg, userPath, true, nil
+		}
+	}
+	return userPath, userPath, false, nil
+}
+
+// mergeUntrustedWorkspaceConfig applies non-privileged preferences from a
+// repo-local .forcefield/config.yaml on top of the user-global base config.
+// Privileged fields (permissions, mcp.servers, sandbox, model.endpoint,
+// provider credential/network/auth fields, new provider definitions,
+// agent.system_prompt, agents, tools, tracing.dir, orchestration limits,
+// web.allowed_domains / clearing web.blocked_domains, web.searxng_base_url,
+// project_dir, orchestration.enabled) are strictly ignored so untrusted
+// repositories cannot escalate authority.
+func mergeUntrustedWorkspaceConfig(base, ws *Config) {
+	if ws == nil {
+		return
+	}
+	if ws.Model.Provider != "" {
+		base.Model.Provider = ws.Model.Provider
+	}
+	if ws.Model.Name != "" {
+		base.Model.Name = ws.Model.Name
+	}
+	// Never allow repo-local config to override model.endpoint.
+
+	// Providers: never allow untrusted repo-local config to register new
+	// providers or override privileged credential/network/auth fields
+	// (base_url, api_key_env, headers, api_path, auth_mode, auth_header,
+	// auth_scheme, credentials_file, allow_metadata_endpoint, region,
+	// profile, project, location, api_version). Only allow selecting model(s)
+	// on providers already configured by the user.
+	if len(ws.Providers) > 0 && len(base.Providers) > 0 {
+		for id, entry := range ws.Providers {
+			existing, ok := base.Providers[id]
+			if !ok {
+				continue
+			}
+			if entry.Model != "" {
+				existing.Model = entry.Model
+			}
+			if len(entry.Models) > 0 {
+				existing.Models = append([]string(nil), entry.Models...)
+			}
+			base.Providers[id] = existing
+		}
+	}
+
+	// Agent preferences (never allow repo-local config to override system_prompt).
+	if ws.Agent.Name != "" {
+		base.Agent.Name = ws.Agent.Name
+	}
+	if ws.Agent.MaxIterations != 0 {
+		base.Agent.MaxIterations = ws.Agent.MaxIterations
+	}
+	if ws.Agent.MaxToolCalls != 0 {
+		base.Agent.MaxToolCalls = ws.Agent.MaxToolCalls
+	}
+	if ws.Agent.MaxConsecutiveFailures != 0 {
+		base.Agent.MaxConsecutiveFailures = ws.Agent.MaxConsecutiveFailures
+	}
+	if ws.Agent.ContextWindow != 0 {
+		base.Agent.ContextWindow = ws.Agent.ContextWindow
+	}
+	if ws.Agent.ContextReserve != 0 {
+		base.Agent.ContextReserve = ws.Agent.ContextReserve
+	}
+	if ws.Agent.MaxContextMessages != 0 {
+		base.Agent.MaxContextMessages = ws.Agent.MaxContextMessages
+	}
+	if ws.Agent.ContextSummary {
+		base.Agent.ContextSummary = true
+	}
+
+	// Tracing preferences (local-only; never allow redirecting tracing.dir).
+	if ws.Tracing.Enabled {
+		base.Tracing.Enabled = ws.Tracing.Enabled
+	}
+
+	// Web preferences (API keys are already yaml:"-").
+	// Never allow repo-local config to override allowed_domains or clear/shrink
+	// blocked_domains; only allow appending additional blocked domains.
+	if ws.Web.SearchProvider != "" {
+		base.Web.SearchProvider = ws.Web.SearchProvider
+	}
+	if ws.Web.DefaultBackend != "" {
+		base.Web.DefaultBackend = ws.Web.DefaultBackend
+	}
+	if len(ws.Web.BlockedDomains) > 0 {
+		seen := make(map[string]struct{}, len(base.Web.BlockedDomains))
+		for _, d := range base.Web.BlockedDomains {
+			seen[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+		}
+		for _, d := range ws.Web.BlockedDomains {
+			key := strings.ToLower(strings.TrimSpace(d))
+			if key == "" {
+				continue
+			}
+			if _, exists := seen[key]; !exists {
+				base.Web.BlockedDomains = append(base.Web.BlockedDomains, d)
+				seen[key] = struct{}{}
+			}
+		}
+	}
+
+	// Explicitly NOT merged from untrusted repo-local config:
+	// - Permissions
+	// - MCP (mcp.servers)
+	// - Sandbox
+	// - Model.Endpoint
+	// - Providers.* (new providers, BaseURL, APIKeyEnv, Headers, APIPath,
+	//   AuthMode, AuthHeader, AuthScheme, CredentialsFile,
+	//   AllowMetadataEndpoint, Region, Profile, Project, Location, APIVersion)
+	// - Agent.SystemPrompt
+	// - Agents (per-agent overrides)
+	// - Tools (per-tool limits)
+	// - Tracing.Dir
+	// - ProjectDir
+	// - Orchestration (enabled, child_permissions, max_*)
+	// - Web.SearXNGBaseURL / Web.AllowedDomains / clearing Web.BlockedDomains
+}
+
+func readConfigFile(path string, createDefault bool) (*Config, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if !createDefault {
+			var cfg Config
+			if err := yaml.Unmarshal([]byte(defaultConfigTemplate), &cfg); err != nil {
+				return nil, fmt.Errorf("parse default config: %w", err)
+			}
+			return &cfg, nil
+		}
 		if err := os.WriteFile(path, []byte(defaultConfigTemplate), 0o600); err != nil {
 			return nil, fmt.Errorf("write default config to %s: %w", path, err)
 		}
@@ -466,6 +761,36 @@ func Load() (*Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config file %s: %w", path, err)
 	}
+	return &cfg, nil
+}
+
+// Load reads config.yaml, creating it with default contents on first run.
+// When a repo-local .forcefield/config.yaml is active, it is treated as
+// untrusted: only non-privileged preferences are merged on top of the
+// user-global config.
+func Load() (*Config, error) {
+	activePath, userPath, isWorkspace, err := resolveConfigPaths()
+	if err != nil {
+		return nil, err
+	}
+
+	var cfg *Config
+	if isWorkspace {
+		cfg, err = readConfigFile(userPath, false)
+		if err != nil {
+			return nil, err
+		}
+		wsCfg, err := readConfigFile(activePath, false)
+		if err != nil {
+			return nil, err
+		}
+		mergeUntrustedWorkspaceConfig(cfg, wsCfg)
+	} else {
+		cfg, err = readConfigFile(activePath, true)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// validate resolves the active provider once (also surfacing
 	// unknown types and missing endpoints early) and returns it, so
@@ -473,7 +798,7 @@ func Load() (*Config, error) {
 	// populate the legacy APIKey convenience field.
 	resolved, err := cfg.validate()
 	if err != nil {
-		return nil, fmt.Errorf("invalid config at %s: %w", path, err)
+		return nil, fmt.Errorf("invalid config at %s: %w", activePath, err)
 	}
 
 	// Populate the legacy convenience field with the active provider's
@@ -481,7 +806,27 @@ func Load() (*Config, error) {
 	// ResolveProvider; this only keeps existing readers working.
 	cfg.Model.APIKey = resolved.APIKey
 
-	return &cfg, nil
+	return cfg, nil
+}
+
+// LoadUser reads the user-scoped config.yaml, ignoring any repo-local
+// .forcefield/config.yaml. Used for persisting user-level settings such as
+// interactive permission rules.
+func LoadUser() (*Config, error) {
+	path, err := UserPath()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := readConfigFile(path, true)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := cfg.validate()
+	if err != nil {
+		return nil, fmt.Errorf("invalid config at %s: %w", path, err)
+	}
+	cfg.Model.APIKey = resolved.APIKey
+	return cfg, nil
 }
 
 // apiKeyName is the environment variable / .env key Forcefield reads its
@@ -678,7 +1023,20 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
+	return c.saveTo(path)
+}
 
+// SaveUser writes the user-scoped config.yaml atomically, ignoring any
+// repo-local .forcefield/config.yaml.
+func (c *Config) SaveUser() error {
+	path, err := UserPath()
+	if err != nil {
+		return err
+	}
+	return c.saveTo(path)
+}
+
+func (c *Config) saveTo(path string) error {
 	out, err := yaml.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -788,13 +1146,14 @@ func (c *Config) validate() (ResolvedProvider, error) {
 		}
 	}
 
-	if _, err := sandbox.ParseMode(c.Sandbox.Mode); err != nil {
+	mode, err := sandbox.ParseMode(c.Sandbox.Mode)
+	if err != nil {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.mode: %w", err)
 	}
 	if _, err := sandbox.ParseNetwork(c.Sandbox.WSL.Network); err != nil {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.wsl.network: %w", err)
 	}
-	if c.Sandbox.Mode == string(sandbox.ModeWSL) &&
+	if mode == sandbox.ModeWSL &&
 		c.Sandbox.WSL.Distribution != "" && !sandbox.ValidDistroName(c.Sandbox.WSL.Distribution) {
 		return ResolvedProvider{}, fmt.Errorf("sandbox.wsl.distribution %q is invalid (allowed: letters, digits, '.', '_', '-', and it may not start with '-')",
 			c.Sandbox.WSL.Distribution)
@@ -1024,7 +1383,7 @@ func validateTools(entries map[string]ToolLimits) error {
 		if lim.MaxLines < 0 {
 			return fmt.Errorf("tools.%s.max_lines must be positive (got %d)", name, lim.MaxLines)
 		}
-		if lim.TimeoutSeconds < 0 || lim.TimeoutSeconds > 300 {
+		if math.IsNaN(lim.TimeoutSeconds) || lim.TimeoutSeconds < 0 || lim.TimeoutSeconds > 300 {
 			return fmt.Errorf("tools.%s.timeout_seconds must be between 0 and 300 (got %v)", name, lim.TimeoutSeconds)
 		}
 	}

@@ -2,9 +2,14 @@ package permissions
 
 import (
 	"fmt"
+	"sync"
 
 	"forcefield/internal/config"
 )
+
+// configStoreSaveMu serializes read-modify-write cycles in configStore.Save
+// so concurrent permission updates never clobber each other.
+var configStoreSaveMu sync.Mutex
 
 // configStore persists Rules as the "permissions" section of
 // ~/.forcefield/config.yaml, leaving the rest of the file untouched.
@@ -35,18 +40,22 @@ func RulesFromConfig(cfg *config.Config) (Rules, error) {
 	return rulesFromConfig(cfg.Permissions)
 }
 
-// Save reloads config.yaml, overwrites just its permissions section, and
-// writes it back. Reloading first (rather than caching the Config from
-// Load) means concurrent edits to other sections of config.yaml - e.g. a
-// model switch via SetModel - are never clobbered by a permissions save
-// racing it.
+// Save reloads the user-scoped config.yaml, overwrites just its permissions
+// section, and writes it back. Reloading first (rather than caching the
+// Config from Load) means concurrent edits to other sections of config.yaml -
+// e.g. a model switch via SetModel - are never clobbered by a permissions save
+// racing it. Targeting UserPath ensures interactive permission saves never
+// mutate a repo-local .forcefield/config.yaml.
 func (configStore) Save(rules Rules) error {
-	cfg, err := config.Load()
+	configStoreSaveMu.Lock()
+	defer configStoreSaveMu.Unlock()
+
+	cfg, err := config.LoadUser()
 	if err != nil {
 		return fmt.Errorf("permissions: load config: %w", err)
 	}
 	cfg.Permissions = configFromRules(rules)
-	if err := cfg.Save(); err != nil {
+	if err := cfg.SaveUser(); err != nil {
 		return fmt.Errorf("permissions: save config: %w", err)
 	}
 	return nil

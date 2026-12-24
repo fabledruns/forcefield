@@ -152,5 +152,29 @@ func TestStatusShowsSaveWarningOnlyOnFailure(t *testing.T) {
 	}
 }
 
+func TestStatusShowsTaskID(t *testing.T) {
+	bound := &fakeContext{
+		stats: command.SessionStats{ID: "sess-1", TaskID: "task-babbage-123"},
+	}
+	if err := NewStatus().Execute(bound, nil); err != nil {
+		t.Fatalf("Status.Execute error = %v", err)
+	}
+	out := strings.Join(bound.lines, "\n")
+	if !strings.Contains(out, "Task:      task-babbage-123") {
+		t.Errorf("status output missing bound task line:\n%s", out)
+	}
+
+	unbound := &fakeContext{
+		stats: command.SessionStats{ID: "sess-2"},
+	}
+	if err := NewStatus().Execute(unbound, nil); err != nil {
+		t.Fatalf("Status.Execute error = %v", err)
+	}
+	outUnbound := strings.Join(unbound.lines, "\n")
+	if strings.Contains(outUnbound, "Task:") {
+		t.Errorf("status output should not display Task line when unbound:\n%s", outUnbound)
+	}
+}
+
 // compile-time interface check for the new Context methods
 var _ command.Context = (*fakeContext)(nil)

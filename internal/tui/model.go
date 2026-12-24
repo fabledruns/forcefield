@@ -270,7 +270,12 @@ type model struct {
 	// (session switch, /clear, quit) are dropped instead of landing in the
 	// new transcript. cancelStream cancels the active stream's context.
 	streamGen    uint64
-	cancelStream context.CancelFunc
+	cancelStream context.CancelCauseFunc
+
+	// ctrlCPausing tracks whether the first Ctrl+C has initiated graceful pause of an active run.
+	// A second Ctrl+C received while ctrlCPausing triggers emergency escalation.
+	ctrlCPausing bool
+	ctrlCTime    time.Time
 
 	// showActivity toggles the transient model-activity labels (Thinking,
 	// Planning, Running…) in the footer. Footer labels stay one-line

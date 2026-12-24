@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"forcefield/internal/config"
@@ -275,5 +276,91 @@ func TestRulesFromConfig_AndConfigFromRules(t *testing.T) {
 	}
 	if got.Tools["shell"] != Ask {
 		t.Errorf("empty tool decision = %v, want Ask", got.Tools["shell"])
+	}
+}
+
+func TestConfigStore_SaveTargetsUserGlobalNotRepoLocal(t *testing.T) {
+	home := isolateHomeForConfigstore(t)
+	if _, err := config.LoadUser(); err != nil {
+		t.Fatalf("LoadUser: %v", err)
+	}
+
+	wsDir := t.TempDir()
+	wsCfgDir := filepath.Join(wsDir, ".forcefield")
+	if err := os.MkdirAll(wsCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsCfgPath := filepath.Join(wsCfgDir, "config.yaml")
+	const origWS = "model:\n  provider: ollama\n  name: repo-model\npermissions:\n  default: ask\n"
+	if err := os.WriteFile(wsCfgPath, []byte(origWS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWd) }()
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewConfigStore()
+	if err := store.Save(Rules{Default: Deny, Tools: map[string]Decision{"shell": Allow}}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Repo-local config must remain untouched.
+	wsAfter, err := os.ReadFile(wsCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(wsAfter) != origWS {
+		t.Errorf("repo-local config mutated:\ngot:\n%s\nwant:\n%s", wsAfter, origWS)
+	}
+
+	// User-global config must hold the saved permissions.
+	userPath := filepath.Join(home, ".forcefield", "config.yaml")
+	userAfter, err := os.ReadFile(userPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(userAfter), "default: deny") || !strings.Contains(string(userAfter), "shell: allow") {
+		t.Errorf("user-global config missing saved permissions:\n%s", userAfter)
+	}
+}
+
+func TestConfigStore_ConcurrentSave(t *testing.T) {
+	isolateHomeForConfigstore(t)
+	if _, err := config.LoadUser(); err != nil {
+		t.Fatalf("LoadUser: %v", err)
+	}
+	store := NewConfigStore()
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			d := Allow
+			if i%2 == 0 {
+				d = Deny
+			}
+			if err := store.Save(Rules{Default: Ask, Tools: map[string]Decision{"shell": d}}); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Save error: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load after concurrent Save: %v", err)
+	}
+	if got := loaded.Tools["shell"]; got != Allow && got != Deny {
+		t.Errorf("unexpected Tools[shell] = %v", got)
 	}
 }

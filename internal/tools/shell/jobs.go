@@ -98,6 +98,7 @@ type Snapshot struct {
 type JobRegistry struct {
 	mu       sync.Mutex
 	jobs     map[string]*Job
+	starting int
 	seq      int
 	executor sandbox.Executor
 	// execOnce guards lazy default-executor construction, mirroring Shell.
@@ -170,6 +171,8 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 	}
 	timeout = tools.ClampTimeout(timeout, tools.DefaultJobTimeout)
 
+	r.sweep()
+
 	r.mu.Lock()
 	active := 0
 	for _, j := range r.jobs {
@@ -180,15 +183,22 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 			active++
 		}
 	}
-	if active >= maxActiveJobs {
+	if active+r.starting >= maxActiveJobs {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("%w (%d max); poll or cancel one first", ErrTooManyJobs, maxActiveJobs)
 	}
+	r.starting++
 	r.seq++
 	id := fmt.Sprintf("job-%d", r.seq)
 	r.mu.Unlock()
-
-	r.sweep()
+	reserved := true
+	defer func() {
+		if reserved {
+			r.mu.Lock()
+			r.starting--
+			r.mu.Unlock()
+		}
+	}()
 
 	var completeRunCleanup func()
 	if control := tools.RunControlFromContext(ctx); control != nil {
@@ -227,6 +237,9 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 
 	stdoutReader, stdoutWriter, err := os.Pipe()
 	if err != nil {
+		if prepared.Cleanup != nil {
+			prepared.Cleanup()
+		}
 		cleanupRegistration()
 		return nil, fmt.Errorf("shell job: create stdout pipe: %w", err)
 	}
@@ -234,13 +247,16 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 	if err != nil {
 		_ = stdoutReader.Close()
 		_ = stdoutWriter.Close()
+		if prepared.Cleanup != nil {
+			prepared.Cleanup()
+		}
 		cleanupRegistration()
 		return nil, fmt.Errorf("shell job: create stderr pipe: %w", err)
 	}
 	cmd.Stdout = stdoutWriter
 	cmd.Stderr = stderrWriter
 
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		_ = stdoutReader.Close()
 		_ = stdoutWriter.Close()
 		_ = stderrReader.Close()
@@ -271,13 +287,15 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 		reaped:    make(chan struct{}),
 		kill:      func() { _ = process.Kill(cmd) },
 	}
-	job.cleanups = append(job.cleanups, func() { release() })
+	job.cleanups = append(job.cleanups, process.DefaultSupervisor().Track(cmd, release, nil))
 	if prepared.Cleanup != nil {
 		job.cleanups = append(job.cleanups, prepared.Cleanup)
 	}
 
 	r.mu.Lock()
 	r.jobs[id] = job
+	r.starting--
+	reserved = false
 	r.mu.Unlock()
 
 	pipeDone := make(chan struct{}, 2)
@@ -294,22 +312,24 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 	// terminate() claims the timeout status before killing, so the
 	// outcome is deterministic even though the kill itself may block
 	// while the waiter wakes.
-	job.timer = time.AfterFunc(timeout, func() {
+	timer := time.AfterFunc(timeout, func() {
 		job.terminate(JobTimeout, -1, fmt.Sprintf("exceeded %s time limit", timeout))
 	})
+	job.mu.Lock()
+	if job.state.terminal() {
+		job.mu.Unlock()
+		timer.Stop()
+	} else {
+		job.timer = timer
+		job.mu.Unlock()
+	}
 
 	go func() {
 		defer close(job.reaped)
 		waitErr := cmd.Wait()
 		// Bounded drain so an inherited pipe handle cannot wedge the
 		// reaper; then close readers to unblock the streamers.
-		select {
-		case <-pipesFinished:
-		case <-time.After(waitDelay):
-			_ = stdoutReader.Close()
-			_ = stderrReader.Close()
-			<-pipesFinished
-		}
+		drainPipes(pipesFinished, stdoutReader, stderrReader, waitDelay)
 		_ = stdoutReader.Close()
 		_ = stderrReader.Close()
 		code := 0

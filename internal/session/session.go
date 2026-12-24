@@ -35,7 +35,10 @@ type Session struct {
 	// Agent is the active specialised agent for this session (e.g. "coding").
 	// Empty means old sessions that predate agents; callers should treat
 	// "" as "general" for backwards compatibility.
-	Agent    string    `json:"agent,omitempty"`
+	Agent string `json:"agent,omitempty"`
+	// TaskID links this conversation session to a persistent task (Babbage).
+	// Empty means standalone sessions not bound to a persistent task.
+	TaskID   string    `json:"task_id,omitempty"`
 	Messages []Message `json:"messages"`
 	// Compacted counts messages dropped by size-bound compaction across the
 	// session lifetime. It makes the retention policy observable instead of
@@ -667,7 +670,8 @@ func (s *Session) RepairInterruptedTurn() int {
 		id   string
 		name string
 	}
-	var orphans []orphan
+	orphansByMsg := make(map[int][]orphan)
+	totalOrphans := 0
 	droppedEmpty := 0
 	for i := range s.Messages {
 		m := &s.Messages[i]
@@ -694,7 +698,8 @@ func (s *Session) RepairInterruptedTurn() int {
 				kept = append(kept, tc)
 				continue
 			}
-			orphans = append(orphans, orphan{id: tc.ID, name: tc.Name})
+			orphansByMsg[i] = append(orphansByMsg[i], orphan{id: tc.ID, name: tc.Name})
+			totalOrphans++
 			resultIDs[tc.ID] = struct{}{} // same ID twice: repair once
 			kept = append(kept, tc)
 		}
@@ -708,10 +713,36 @@ func (s *Session) RepairInterruptedTurn() int {
 			m.Content = "[empty tool call dropped: turn interrupted before the result was recorded]"
 		}
 	}
-	for _, o := range orphans {
-		s.AddToolResult(o.id, o.name, "tool execution cancelled (turn interrupted before the result was recorded)")
+	if totalOrphans > 0 {
+		now := time.Now()
+		const cancelContent = "tool execution cancelled (turn interrupted before the result was recorded)"
+		repaired := make([]Message, 0, len(s.Messages)+totalOrphans)
+		for i := 0; i < len(s.Messages); i++ {
+			repaired = append(repaired, s.Messages[i])
+			batch := orphansByMsg[i]
+			if len(batch) == 0 {
+				continue
+			}
+			// Preserve any existing contiguous tool results for this batch
+			// before inserting synthesized cancelled results.
+			for i+1 < len(s.Messages) && s.Messages[i+1].Role == string(providers.ToolRole) {
+				i++
+				repaired = append(repaired, s.Messages[i])
+			}
+			for _, o := range batch {
+				repaired = append(repaired, Message{
+					Role:       string(providers.ToolRole),
+					Content:    cancelContent,
+					Time:       now,
+					ToolCallID: o.id,
+					Name:       o.name,
+				})
+			}
+		}
+		s.Messages = repaired
+		s.UpdatedAt = now
 	}
-	return len(orphans) + droppedEmpty
+	return totalOrphans + droppedEmpty
 }
 
 // BeginTurn starts a new tool-calling turn envelope, replacing any
@@ -914,7 +945,7 @@ func (s *Session) AppendToolCallToLastAssistant(call providers.ToolCall, content
 			if time.Since(last.Time) < 10*time.Second {
 				// Deduplicate by ID in case the same call is appended twice
 				for _, existing := range last.ToolCalls {
-					if existing.ID == call.ID {
+					if call.ID != "" && existing.ID == call.ID {
 						return
 					}
 				}

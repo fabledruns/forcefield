@@ -89,9 +89,17 @@ func SuperviseFrom(ctx context.Context, budget Budget, used int, child ChildFunc
 			return 1
 		}
 		switch code {
-		case ExitOK, ExitTerminal, ExitNeedsHuman, ExitUnverified:
+		case ExitOK, ExitTerminal, ExitNeedsHuman, ExitUnverified, ExitPaused:
 			emit(SuperviseEvent{Attempt: attempt, Code: code, Final: true})
 			return code
+		case ExitYieldedBudget:
+			// Budget yield: continue immediately to the next bounded run
+			// without exponential backoff and without consuming restart budget.
+			emit(SuperviseEvent{Attempt: attempt, Code: code, Retry: true})
+			if ctx.Err() != nil {
+				emit(SuperviseEvent{Attempt: attempt, Code: ExitNeedsHuman, Final: true})
+				return ExitNeedsHuman
+			}
 		case ExitRetryable:
 			if !budget.Allow(restarts) {
 				emit(SuperviseEvent{Attempt: attempt, Code: code, Exhausted: true, Final: true})

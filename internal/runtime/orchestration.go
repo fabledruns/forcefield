@@ -187,8 +187,21 @@ type orchestrationShared struct {
 	// level of one top-level run; fired dedups the BudgetExhausted
 	// emission so the first crossing reports exactly once. Cancellation
 	// still applies to every over-limit child that keeps recording.
-	turns int
-	fired bool
+	turns     int
+	fired     bool
+	budgetSem chan struct{}
+}
+
+// turnBudgetSem returns a size-1 semaphore shared across every child of one
+// top-level run so concurrent delegated children never hold overlapping
+// un-reconciled turn reservations on a shared TurnBudgeter.
+func (sh *orchestrationShared) turnBudgetSem() chan struct{} {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.budgetSem == nil {
+		sh.budgetSem = make(chan struct{}, 1)
+	}
+	return sh.budgetSem
 }
 
 // consumeTurn charges one child model turn against the aggregate

@@ -14,6 +14,11 @@ import (
 // intervening difference is evidence the agent is stuck.
 const repeatedToolExecutionLimit = 3
 
+// repeatedRunningJobPollLimit allows an active background process to be polled
+// up to 10 consecutive times when it remains running without new output,
+// preventing premature loop aborts on background server or test executions.
+const repeatedRunningJobPollLimit = 10
+
 // loopDetector stops the run when consecutive identical tool batches repeat
 // without progress. IDs excluded; differing batches reset counts. Local to
 // one run; scheduling/execution unchanged. See docs/Runtime.md.
@@ -52,10 +57,14 @@ func (d *loopDetector) Observe(calls []providers.ToolCall, results []ToolResult)
 	callKeys := make([]string, len(calls))
 	resultKeys := make([]string, len(calls))
 	pairs := make([]string, len(calls))
+	allRunningPolls := true
 	for i, call := range calls {
 		callKeys[i] = normalizedToolCall(call)
 		resultKeys[i] = normalizedToolResult(results[i])
 		pairs[i] = callKeys[i] + "\x00" + resultKeys[i]
+		if !isRunningJobPoll(call, results[i]) {
+			allRunningPolls = false
+		}
 	}
 
 	// Providers may return independent calls in a different order. Sort the
@@ -74,14 +83,22 @@ func (d *loopDetector) Observe(calls []providers.ToolCall, results []ToolResult)
 	}
 
 	for i := range calls {
-		if d.observe(d.calls, callKeys[i], resultKeys[i]) {
+		limit := d.limit
+		if isRunningJobPoll(calls[i], results[i]) {
+			limit = repeatedRunningJobPollLimit
+		}
+		if d.observe(d.calls, callKeys[i], resultKeys[i], limit) {
 			return true
 		}
 	}
-	return d.observe(d.cycles, batch, "")
+	cycleLimit := d.limit
+	if allRunningPolls {
+		cycleLimit = repeatedRunningJobPollLimit
+	}
+	return d.observe(d.cycles, batch, "", cycleLimit)
 }
 
-func (d *loopDetector) observe(history map[string]repeatedOperation, key, result string) bool {
+func (d *loopDetector) observe(history map[string]repeatedOperation, key, result string, limit int) bool {
 	previous, ok := history[key]
 	if !ok || previous.result != result {
 		history[key] = repeatedOperation{result: result, count: 1}
@@ -90,7 +107,23 @@ func (d *loopDetector) observe(history map[string]repeatedOperation, key, result
 
 	previous.count++
 	history[key] = previous
-	return previous.count >= d.limit
+	return previous.count >= limit
+}
+
+// isRunningJobPoll reports whether call is a shell_job poll action whose result
+// indicates that the background process is actively running.
+func isRunningJobPoll(call providers.ToolCall, result ToolResult) bool {
+	if call.Name != "shell_job" || result.Name != "shell_job" {
+		return false
+	}
+	action, _ := call.Arguments["action"].(string)
+	if !strings.EqualFold(strings.TrimSpace(action), "poll") {
+		return false
+	}
+	if !result.Success {
+		return false
+	}
+	return strings.Contains(result.Content, "[running]")
 }
 
 // normalizedToolCall produces a stable representation of a model tool

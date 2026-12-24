@@ -901,8 +901,19 @@ func (o *Orchestrator) runChild(
 	}
 	childScope.snap = &childSnap
 
-	childCtx, cancel := context.WithCancel(ctx)
+	childCtx, cancel := context.WithCancel(WithoutTaskBinding(ctx))
 	defer cancel()
+
+	// Serialize TurnBudgeter ReserveTurn -> ReconcileUsage across concurrent
+	// delegated children so they never collide on ActiveReservations[runID].
+	if budgeter, ok := TurnBudgeterFrom(childCtx); ok && scope.shared != nil {
+		sb := &serializedTurnBudgeter{
+			inner: budgeter,
+			sem:   scope.shared.turnBudgetSem(),
+		}
+		defer sb.releaseIfHeld()
+		childCtx = WithTurnBudgeter(childCtx, sb)
+	}
 
 	history := []providers.Message{{Role: providers.UserRole, Content: taskText}}
 	initial := buildMessagesWithBudget(history, childSnap.agent, childSnap.contextBudget)
@@ -1156,6 +1167,53 @@ func dedupToolNames(list []string) []string {
 		}
 	}
 	return uniq
+}
+
+// serializedTurnBudgeter ensures only one delegated child holds an active
+// un-reconciled turn reservation on a shared TurnBudgeter at a time, while
+// honoring context cancellation while waiting for the lock.
+type serializedTurnBudgeter struct {
+	inner TurnBudgeter
+	sem   chan struct{}
+
+	mu   sync.Mutex
+	held bool
+}
+
+func (s *serializedTurnBudgeter) ReserveTurn(ctx context.Context) (TurnReservation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return TurnReservation{}, ctx.Err()
+	}
+	res, err := s.inner.ReserveTurn(ctx)
+	if err != nil {
+		<-s.sem
+		return TurnReservation{}, err
+	}
+	s.mu.Lock()
+	s.held = true
+	s.mu.Unlock()
+	return res, nil
+}
+
+func (s *serializedTurnBudgeter) ReconcileUsage(ctx context.Context, turnIndex int, promptTokens, completionTokens int64, duration time.Duration, ambiguous bool) error {
+	defer s.releaseIfHeld()
+	return s.inner.ReconcileUsage(ctx, turnIndex, promptTokens, completionTokens, duration, ambiguous)
+}
+
+func (s *serializedTurnBudgeter) releaseIfHeld() {
+	s.mu.Lock()
+	if !s.held {
+		s.mu.Unlock()
+		return
+	}
+	s.held = false
+	s.mu.Unlock()
+	<-s.sem
 }
 
 // childAskSerial returns the shared ask serializer in interactive mode,

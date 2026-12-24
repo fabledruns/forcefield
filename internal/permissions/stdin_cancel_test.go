@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -92,5 +93,50 @@ func TestStdinAsker_ScrubsSecrets(t *testing.T) {
 	}
 	if rendered := out.String(); strings.Contains(rendered, secret) {
 		t.Errorf("headless prompt leaked secret:\n%s", rendered)
+	}
+}
+
+func TestStdinAsker_RepeatedCancelDoesNotLeakReaders(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	asker := &StdinAsker{In: pr, Out: io.Discard}
+
+	// Prime the single reader once so goroutine baseline includes it.
+	ctx0, cancel0 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, _ = asker.Ask(ctx0, Request{Tool: "shell", Arguments: map[string]any{}})
+	cancel0()
+	time.Sleep(20 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, err := asker.Ask(ctx, Request{Tool: "shell", Arguments: map[string]any{}})
+		cancel()
+		if err == nil {
+			t.Fatalf("iteration %d: expected timeout error, got nil", i)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	after := runtime.NumGoroutine()
+	if after > baseline+1 {
+		t.Errorf("goroutine count grew from %d to %d across 20 cancelled Ask calls", baseline, after)
+	}
+}
+
+func TestStdinAsker_MultiLineSequentialAnswers(t *testing.T) {
+	asker := &StdinAsker{In: strings.NewReader("y\nn\n"), Out: io.Discard}
+	got1, err := asker.Ask(context.Background(), Request{Tool: "shell", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatalf("first Ask error = %v", err)
+	}
+	if got1 != PromptAllowOnce {
+		t.Errorf("first Ask = %v, want %v", got1, PromptAllowOnce)
+	}
+	got2, err := asker.Ask(context.Background(), Request{Tool: "shell", Arguments: map[string]any{}})
+	if err != nil {
+		t.Fatalf("second Ask error = %v", err)
+	}
+	if got2 != PromptDenyOnce {
+		t.Errorf("second Ask = %v, want %v", got2, PromptDenyOnce)
 	}
 }

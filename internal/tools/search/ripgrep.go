@@ -544,7 +544,7 @@ func (s SearchCode) runRg(ctx context.Context, params searchCodeParams, root, re
 	stderr := &rgCappedWriter{max: searchCodeStderrMax}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		durationMs := time.Since(started).Milliseconds()
 		if runCtx.Err() == context.DeadlineExceeded {
 			return tools.Result{IsError: true, Content: fmt.Sprintf("search timed out after %s", timeout), DurationMs: durationMs}, nil

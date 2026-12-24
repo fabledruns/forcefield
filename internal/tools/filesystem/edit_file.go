@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"forcefield/internal/sandbox"
 	"forcefield/internal/tools"
@@ -187,7 +189,15 @@ func (e EditFile) Execute(ctx context.Context, args map[string]any) (tools.Resul
 		if strings.Contains(err.Error(), "escapes") || strings.Contains(err.Error(), "outside") {
 			return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: path escapes the authorized workspace", path)}, nil
 		}
-		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: file does not exist; use write_file to create new files", path)}, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: file does not exist; use write_file to create new files", path)}, nil
+		}
+		if errors.Is(err, sandbox.ErrInvalidDir) {
+			if _, statErr := os.Lstat(checkPath); os.IsNotExist(statErr) {
+				return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: file does not exist; use write_file to create new files", path)}, nil
+			}
+		}
+		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: %v", path, err)}, nil
 	}
 
 	// Double-check resolved path is not a symlink.
@@ -312,10 +322,17 @@ func (e EditFile) Execute(ctx context.Context, args map[string]any) (tools.Resul
 		e.preCommitHook(resolved)
 	}
 
-	// Concurrent modification check: re-stat the file to ensure no other process altered it.
-	postStat, err := os.Stat(resolved)
+	// Concurrent modification check: re-lstat the file to ensure no other process altered it
+	// or replaced it with a symlink or non-regular file.
+	postStat, err := os.Lstat(resolved)
 	if err != nil {
 		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: %v", path, err)}, nil
+	}
+	if postStat.Mode()&os.ModeSymlink != 0 || !postStat.Mode().IsRegular() {
+		return tools.Result{
+			IsError: true,
+			Content: fmt.Sprintf("cannot edit %s: path is no longer a regular file", path),
+		}, nil
 	}
 	if !postStat.ModTime().Equal(originalModTime) || postStat.Size() != originalSize {
 		return tools.Result{
@@ -356,8 +373,8 @@ func (e EditFile) Execute(ctx context.Context, args map[string]any) (tools.Resul
 		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: close error: %v", path, err)}, nil
 	}
 
-	// Atomic rename to target path.
-	if err := os.Rename(tmpPath, resolved); err != nil {
+	// Atomic rename to target path (with bounded retry for transient Windows locks).
+	if err := replaceFile(tmpPath, resolved); err != nil {
 		return tools.Result{IsError: true, Content: fmt.Sprintf("cannot edit %s: commit error: %v", path, err)}, nil
 	}
 	committed = true
@@ -373,6 +390,19 @@ func (e EditFile) Execute(ctx context.Context, args map[string]any) (tools.Resul
 	return tools.Result{
 		Content: fmt.Sprintf("successfully applied %d edit(s) to %s (%s)", len(edits), path, deltaStr),
 	}, nil
+}
+
+func replaceFile(src, dst string) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
+		}
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func detectLineEnding(s string) string {

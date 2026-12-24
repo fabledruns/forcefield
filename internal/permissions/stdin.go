@@ -8,9 +8,49 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"forcefield/internal/redact"
 )
+
+type stdinLineResult struct {
+	line string
+	err  error
+}
+
+// stdinLinePump ensures at most one goroutine reads from an underlying
+// io.Reader at a time across repeated (and possibly cancelled) Ask calls.
+// This prevents unbounded parked reader goroutines from accumulating or
+// stealing lines when callers cancel prompts.
+type stdinLinePump struct {
+	reader *bufio.Reader
+	lines  chan stdinLineResult
+	mu     sync.Mutex
+	active bool
+}
+
+func newStdinLinePump(in io.Reader) *stdinLinePump {
+	return &stdinLinePump{
+		reader: bufio.NewReader(in),
+		lines:  make(chan stdinLineResult, 1),
+	}
+}
+
+func (p *stdinLinePump) ensureReading() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active || len(p.lines) > 0 {
+		return
+	}
+	p.active = true
+	go func() {
+		line, err := p.reader.ReadString('\n')
+		p.mu.Lock()
+		p.active = false
+		p.lines <- stdinLineResult{line: line, err: err}
+		p.mu.Unlock()
+	}()
+}
 
 // StdinAsker prompts the user on a plain terminal - the default
 // interactive experience for "ff run" and any other non-TUI entry point.
@@ -20,6 +60,20 @@ import (
 type StdinAsker struct {
 	In  io.Reader
 	Out io.Writer
+
+	pumpMu sync.Mutex
+	pumpIn io.Reader
+	pump   *stdinLinePump
+}
+
+func (a *StdinAsker) linePump(in io.Reader) *stdinLinePump {
+	a.pumpMu.Lock()
+	defer a.pumpMu.Unlock()
+	if a.pump == nil || a.pumpIn != in {
+		a.pumpIn = in
+		a.pump = newStdinLinePump(in)
+	}
+	return a.pump
 }
 
 // NewStdinAsker returns an asker using the process stdin and stdout.
@@ -51,6 +105,9 @@ func (a *StdinAsker) Ask(ctx context.Context, req Request) (Prompt, error) {
 	// be captured by logs or pipes. Display only; the approval decision
 	// itself is unaffected.
 	fmt.Fprintf(out, "\nTool wants permission\n\nTool:\n%s\n\nArguments:\n%s\n", req.Tool, redact.Scrub(string(args)))
+	if req.ResolvedPath != "" {
+		fmt.Fprintf(out, "\nResolved path:\n%s\n", redact.Scrub(req.ResolvedPath))
+	}
 
 	// Child-agent attribution: a delegated child's ask shows the chain
 	// that led there (root first) so the operator is never left guessing
@@ -77,39 +134,17 @@ func (a *StdinAsker) Ask(ctx context.Context, req Request) (Prompt, error) {
 
 	fmt.Fprint(out, "\nAllow?\n\n(y) Yes\n(n) No\n(a) Always allow this tool\n(d) Always deny this tool\n\n> ")
 
-	// Read on a dedicated goroutine so ctx cancellation (Ctrl+C during
-	// "ff run") unblocks the prompt: a blocked terminal read cannot be
-	// interrupted directly. One reader owns the buffered stream for the
-	// whole prompt so multi-line piped input is never lost to over-reads.
-	// The reader parks after Ask returns (answer, EOF, or cancel) and
-	// exits on EOF or process end; at most one parks per prompt.
-	type lineResult struct {
-		line string
-		err  error
-	}
-	lines := make(chan lineResult)
-	parked := make(chan struct{})
-	defer close(parked)
-	reader := bufio.NewReader(in)
-	go func() {
-		for {
-			line, err := reader.ReadString('\n')
-			select {
-			case lines <- lineResult{line: line, err: err}:
-			case <-parked:
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
+	// Reuse a single line pump per io.Reader so ctx cancellation (Ctrl+C
+	// during "ff run") unblocks the prompt without spawning unbounded
+	// parked reader goroutines across repeated cancelled prompts.
+	pump := a.linePump(in)
 
 	for {
+		pump.ensureReading()
 		select {
 		case <-ctx.Done():
 			return PromptDenyOnce, ctx.Err()
-		case res := <-lines:
+		case res := <-pump.lines:
 			line, err := res.line, res.err
 			answer := strings.ToLower(strings.TrimSpace(line))
 

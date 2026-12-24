@@ -56,6 +56,11 @@ func NewOpenAICompatible(spec Spec) *OpenAICompatible {
 		retry:  defaultRetryPolicy,
 		gate:   newRequestGate(),
 	}
+	if preset, ok := PresetByID(spec.ID); ok && preset.AuthEnvVar != "" {
+		p.authHintEnv = preset.AuthEnvVar
+	} else if strings.EqualFold(spec.ID, "nebius") || strings.EqualFold(spec.Type, "nebius") {
+		p.authHintEnv = DefaultNebiusAuthEnvVar
+	}
 	// For NVIDIA models that support thinking, enable reasoning streaming by
 	// default to preserve existing behavior for those models (e.g., z-ai/glm-5.2).
 	// For models where thinking is not a separate capability (DeepSeek, Muse),

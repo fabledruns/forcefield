@@ -70,7 +70,7 @@ func TestRunCommand_ResumeExitCodes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var exited *int
-			resumeRunner = func(context.Context, string, int) (int, error) {
+			resumeRunner = func(context.Context, string, int, ...string) (int, error) {
 				return tc.code, tc.err
 			}
 			osExit = func(code int) {

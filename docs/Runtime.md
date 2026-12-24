@@ -272,3 +272,26 @@ Delegation is a per-run capability, implemented as an ordinary tool:
 - The runtime owns the multi-turn tool loop. Providers stream only one turn.
 - Programmatic model/provider switches (`SetModel`/`SetProvider`) take effect on the next request and are in-memory only until `SaveConfig` is called. The TUI `/model` and `/provider` commands persist via `SaveConfig`, so interactive picks survive restarts. Length-truncated (`finish_reason=length`) and incomplete turns (stream closed without a terminal marker) block or error instead of reporting success; truncated tool calls are never executed. A turn streaming past 8 MiB without terminating fails as a non-retryable runaway-stream error instead of growing without bound. See `docs/Config.md`.
 - Cancellation through context stops emission and ends the run cleanly when possible.
+
+## Dual-SIGINT Signal Coordination & Interruption Lifecycle
+
+Forcefield implements a deterministic, cross-platform signal coordinator (`internal/signals`) to govern operator interruption (`SIGINT`, `SIGTERM`, Windows Console Events `CTRL_C_EVENT`, `CTRL_BREAK_EVENT`, `CTRL_CLOSE_EVENT`):
+
+- **First Interrupt (Graceful Pause)**:
+  - Transitions state to `StatePausing`.
+  - Cancels execution context with `task.ErrPauseRequested`.
+  - Runs a 5-second cooperative grace window (`DefaultGracePeriod`).
+  - Active tool processes are requested to terminate cooperatively.
+  - Active model streams and tool batches stop at the active turn/tool boundary.
+  - The runtime settles the active task run as `RunInterrupted` with exit code `ExitPaused` (7).
+  - Preserves Tier 1 data store consistency and releases Tier 2 execution lease (`.run.lock`), leaving the task cleanly resumable.
+- **Debounce Window**:
+  - A 250ms debounce window suppresses duplicate signal events caused by simultaneous OS console delivery and keystroke echoing.
+- **Second Interrupt & Grace Timeout (Emergency Escalation)**:
+  - If a second interrupt arrives after the debounce window, or if the 5-second grace window expires:
+  - Transitions immediately to `StateAborting`.
+  - Escalates to emergency teardown: forceful termination of child processes (`process.DefaultSupervisor().KillAll()`).
+  - Releases lock descriptors, flushes minimal diagnostic error to stderr, and exits with `ExitTerminal` (2).
+- **Process Supervision**:
+  - `internal/process.Supervisor` centrally tracks active child processes spawned by shell tools, background jobs, and MCP servers.
+  - Ensures clean teardown and prevents orphaned subprocesses on both Unix and Windows.

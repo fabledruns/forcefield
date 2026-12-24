@@ -12,6 +12,8 @@ import (
 	"forcefield/internal/runtime"
 	"forcefield/internal/session"
 	"forcefield/internal/skills"
+	"forcefield/internal/task"
+	"time"
 )
 
 // newRegistry builds the set of slash commands available in the interactive chat.
@@ -40,6 +42,10 @@ func newRegistry() *command.Registry {
 	reg.Register(builtin.NewPlan())
 	reg.Register(builtin.NewBuild())
 	reg.Register(builtin.NewMCP())
+	reg.Register(builtin.NewTask())
+	reg.Register(builtin.NewPause())
+	reg.Register(builtin.NewResume())
+	reg.Register(builtin.NewSteer())
 	return reg
 }
 
@@ -306,7 +312,7 @@ func (m *model) providerSummaries() []runtime.ProviderSummary {
 
 // SessionStats describes the active conversation for /status.
 func (m *model) SessionStats() command.SessionStats {
-	stats := command.SessionStats{ID: m.session.ID, Messages: len(m.session.Messages)}
+	stats := command.SessionStats{ID: m.session.ID, Messages: len(m.session.Messages), TaskID: m.session.TaskID}
 	for _, msg := range m.session.Messages {
 		stats.Chars += len(msg.Content)
 	}
@@ -315,6 +321,128 @@ func (m *model) SessionStats() command.SessionStats {
 		stats.PlanStatus = m.session.Plan.Status
 	}
 	return stats
+}
+
+// TaskID returns the active persistent task identifier if bound.
+func (m *model) TaskID() string {
+	if m.session != nil {
+		return m.session.TaskID
+	}
+	return ""
+}
+
+// taskStoreResolver returns the task store for the current project.
+// Package var so tests can stub/redirect store access.
+var taskStoreResolver = func() *task.Store {
+	return task.DefaultStore()
+}
+
+// BindTask binds the active conversation session to taskID.
+func (m *model) BindTask(taskID string) error {
+	if m.session == nil {
+		return fmt.Errorf("no active session")
+	}
+	m.session.TaskID = taskID
+	return m.session.Save()
+}
+
+// PauseTask pauses execution of the active task with reason.
+func (m *model) PauseTask(reason string) error {
+	taskID := ""
+	if m.session != nil {
+		taskID = m.session.TaskID
+	}
+	if taskID == "" {
+		if m.runActive() {
+			m.stopStreamWithCause(task.ErrPauseRequested, true)
+			return nil
+		}
+		return fmt.Errorf("no active task to pause")
+	}
+	if m.runActive() {
+		m.stopStreamWithCause(task.ErrPauseRequested, true)
+	}
+	store := taskStoreResolver()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if reason == "" {
+		reason = "paused by operator via /pause"
+	}
+	return store.PauseTask(ctx, taskID, reason)
+}
+
+// ResumeTask resumes execution of the active task with a fresh execution lease.
+func (m *model) ResumeTask() error {
+	if m.runActive() {
+		return fmt.Errorf("a run is already in progress — wait for it or pause/cancel it first")
+	}
+	taskID := ""
+	if m.session != nil {
+		taskID = m.session.TaskID
+	}
+	if taskID == "" {
+		return fmt.Errorf("no task specified and session is not bound to a task")
+	}
+	store := taskStoreResolver()
+	t, err := store.Load(taskID)
+	if err != nil {
+		return fmt.Errorf("load task %s: %w", taskID, err)
+	}
+	if t.Status == task.TaskCancelled {
+		return fmt.Errorf("task %s is cancelled and cannot be resumed", taskID)
+	}
+	if t.Status == task.TaskComplete {
+		return fmt.Errorf("task %s is already complete", taskID)
+	}
+	if t.Status == task.TaskBlocked {
+		return fmt.Errorf("task %s is blocked (macro stall ceiling reached); run 'ff task rearm %s' before resuming", taskID, taskID)
+	}
+
+	prompt := "Continue task execution"
+	if t.ActiveStepID != "" {
+		if s := t.FindStep(t.ActiveStepID); s != nil && s.Title != "" {
+			prompt = fmt.Sprintf("Continue step %s: %s", s.ID, s.Title)
+		}
+	} else if t.Objective != "" {
+		prompt = fmt.Sprintf("Continue task: %s", t.Objective)
+	}
+
+	return m.beginTurn(prompt, turnChat)
+}
+
+// SteerTask enqueues a steering directive for the active task.
+func (m *model) SteerTask(directive string) (*task.SteeringRecord, error) {
+	taskID := ""
+	if m.session != nil {
+		taskID = m.session.TaskID
+	}
+	if taskID == "" {
+		return nil, fmt.Errorf("no active task; session is not bound to a task (use /task <id> first)")
+	}
+	store := taskStoreResolver()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return store.EnqueueSteering(ctx, taskID, directive)
+}
+
+// TaskDetails loads persistent task state for taskID (or active task if empty).
+func (m *model) TaskDetails(taskID string) (*task.PersistentTask, error) {
+	if taskID == "" {
+		if m.session != nil {
+			taskID = m.session.TaskID
+		}
+	}
+	if taskID == "" {
+		return nil, fmt.Errorf("no task specified and session is not bound to a task")
+	}
+	store := taskStoreResolver()
+	return store.Load(taskID)
+}
+
+// ListTasks lists all persistent tasks in the project store.
+func (m *model) ListTasks() ([]task.PersistentTask, error) {
+	store := taskStoreResolver()
+	return store.List()
 }
 
 // ContextInfo describes estimated context consumption for /usage and

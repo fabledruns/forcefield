@@ -388,7 +388,7 @@ func (g Git) runCappedWith(ctx context.Context, git, root string, extraConfig []
 	process.Configure(cmd)
 	cmd.Cancel = func() error { return process.Kill(cmd) }
 	cmd.WaitDelay = gitWaitDelay
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		detail := strings.TrimRight(stderr.String(), "\n")
 		if detail == "" {
 			detail = err.Error()

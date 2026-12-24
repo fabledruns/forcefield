@@ -274,7 +274,9 @@ func TestSuperviseCommandRouting(t *testing.T) {
 		{"unverified stops without restart", []int{5}, 5, 1},
 		{"retryable then success", []int{3, 0}, 0, 2},
 		{"exhausted keeps last code", []int{3, 3, 3, 3, 3, 3, 3}, 3, 6},
-		{"unknown code fails closed", []int{7}, 1, 1},
+		{"unknown code fails closed", []int{8}, 1, 1},
+		{"paused stops", []int{recovery.ExitPaused}, recovery.ExitPaused, 1},
+		{"yielded budget continues", []int{recovery.ExitYieldedBudget, 0}, 0, 2},
 		{"spawn failure fails closed", []int{-1}, 1, 1},
 	}
 	for _, tc := range cases {
