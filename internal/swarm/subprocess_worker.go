@@ -244,7 +244,14 @@ func (w *SubprocessWorker) ExecuteUnit(ctx context.Context, pt *task.PersistentT
 		waitTimer := time.NewTimer(w.Config.CancelGrace)
 		defer waitTimer.Stop()
 		select {
-		case <-resCh:
+		case out := <-resCh:
+			res := classifyExecutionError(ctx, pt, ctxError(ctx))
+			if out.err != nil && res.ErrReason != "" {
+				res.ErrReason = fmt.Sprintf("%s (worker err: %v)", res.ErrReason, out.err)
+			} else if !out.res.Success && out.res.Error != "" && res.ErrReason != "" {
+				res.ErrReason = fmt.Sprintf("%s (worker: %s)", res.ErrReason, out.res.Error)
+			}
+			return res, nil
 		case <-waitTimer.C:
 			cancelExec()
 		}
