@@ -475,10 +475,38 @@ func TestPhase14A_RepeatedExternalPauseResumeAndTimeoutDistinction(t *testing.T)
 			t.Fatalf("CreateProject: %v", err)
 		}
 
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(150*time.Millisecond))
-		defer cancel()
+		// Use a manually triggerable deadline context so the test never flakes
+		// before the worker claims the step on slow CI runners.
+		expireCh := make(chan struct{})
+		var expireOnce sync.Once
+		expire := func() { expireOnce.Do(func() { close(expireCh) }) }
+		ctx := &manualDeadlineCtx{Context: context.Background(), done: expireCh}
+		defer expire()
 
-		code, runErr := orch.Run(ctx, pt.ID)
+		type runResult struct {
+			code int
+			err  error
+		}
+		resCh := make(chan runResult, 1)
+		go func() {
+			c, e := orch.Run(ctx, pt.ID)
+			resCh <- runResult{code: c, err: e}
+		}()
+
+		// Wait deterministically until the worker has claimed the step and entered
+		// the blocking provider call before simulating a deadline timeout.
+		select {
+		case <-startedCh:
+		case r := <-resCh:
+			t.Fatalf("orch.Run exited before worker started: code=%d err=%v", r.code, r.err)
+		case <-time.After(10 * time.Second):
+			expire()
+			t.Fatal("timed out waiting for worker to enter blocking provider")
+		}
+		expire()
+
+		rr := <-resCh
+		code, runErr := rr.code, rr.err
 		if !errors.Is(runErr, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded error, got code=%d err=%v", code, runErr)
 		}
@@ -715,4 +743,31 @@ func TestPhase14A_ShutdownDrainReleaseErrorNotDiscarded(t *testing.T) {
 		t.Fatalf("expected worker lease released on Run exit after drain failure, got: %v", err)
 	}
 	_ = probe.Release()
+}
+
+type manualDeadlineCtx struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *manualDeadlineCtx) Deadline() (time.Time, bool) {
+	select {
+	case <-c.done:
+		return time.Now(), true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func (c *manualDeadlineCtx) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *manualDeadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
