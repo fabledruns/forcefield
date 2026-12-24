@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,15 +106,56 @@ func TestRepairSwarm_CorruptSwarmState(t *testing.T) {
 	store, dir := setupRepairTestStore(t)
 	projectID := "test-corrupt-swarm-state"
 	createTestProject(t, store, projectID, []task.PlanStep{
-		{ID: "s1", Title: "Step 1", Status: task.StepReady},
+		{ID: "s1", Title: "Step 1", Status: task.StepReady, WorkerEpoch: 7},
 	})
+
+	// Record a run with an even higher worker epoch on the task file.
+	pt, err := store.TaskStore().Load(projectID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	pt.Runs = append(pt.Runs, task.TaskRunRecord{
+		RunID:       "run-epoch-12",
+		WorkerEpoch: 12,
+		Outcome:     task.RunInterrupted,
+	})
+	if err := store.TaskStore().Save(pt); err != nil {
+		t.Fatalf("save task with epoch: %v", err)
+	}
 
 	// Corrupt .swarm.json with invalid JSON
 	swarmPath := filepath.Join(dir, projectID+".swarm.json")
-	if err := os.WriteFile(swarmPath, []byte("{invalid json truncated..."), 0o644); err != nil {
+	corruptContent := []byte("{invalid json truncated...")
+	if err := os.WriteFile(swarmPath, corruptContent, 0o644); err != nil {
 		t.Fatalf("corrupt swarm file: %v", err)
 	}
 
+	// 1. dryRun must report a critical finding and NOT modify disk.
+	dryReport, err := store.RepairSwarm(context.Background(), projectID, true)
+	if err != nil {
+		t.Fatalf("dry-run repair error: %v", err)
+	}
+	if dryReport.Repaired {
+		t.Error("expected dry-run Repaired=false")
+	}
+	foundCritical := false
+	for _, f := range dryReport.Findings {
+		if f.Code == "CORRUPT_SWARM_STATE" && f.Severity == SeverityCritical && f.SkippedFix {
+			foundCritical = true
+		}
+	}
+	if !foundCritical {
+		t.Fatalf("expected critical skipped CORRUPT_SWARM_STATE finding in dry-run, got %+v", dryReport.Findings)
+	}
+	afterDry, err := os.ReadFile(swarmPath)
+	if err != nil {
+		t.Fatalf("read swarm file after dry-run: %v", err)
+	}
+	if string(afterDry) != string(corruptContent) {
+		t.Fatalf("dry-run modified corrupt swarm file: got %q, want %q", string(afterDry), string(corruptContent))
+	}
+
+	// 2. Real repair must back up corrupt file and derive NextWorkerEpoch = maxEpoch + 1 (13).
 	report, err := store.RepairSwarm(context.Background(), projectID, false)
 	if err != nil {
 		t.Fatalf("repair error: %v", err)
@@ -121,8 +163,20 @@ func TestRepairSwarm_CorruptSwarmState(t *testing.T) {
 	if !report.Repaired {
 		t.Error("expected Repaired=true")
 	}
-	if !report.Repaired {
-		t.Error("expected Repaired=true")
+
+	backups, err := filepath.Glob(swarmPath + ".corrupt.*")
+	if err != nil {
+		t.Fatalf("glob corrupt backups: %v", err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("expected exactly 1 corrupt backup file, got %d (%v)", len(backups), backups)
+	}
+	backupData, err := os.ReadFile(backups[0])
+	if err != nil {
+		t.Fatalf("read corrupt backup: %v", err)
+	}
+	if string(backupData) != string(corruptContent) {
+		t.Errorf("backup content = %q, want %q", string(backupData), string(corruptContent))
 	}
 
 	state, err := store.LoadSwarm(projectID)
@@ -131,6 +185,36 @@ func TestRepairSwarm_CorruptSwarmState(t *testing.T) {
 	}
 	if state.ProjectID != projectID {
 		t.Errorf("expected project ID %s, got %s", projectID, state.ProjectID)
+	}
+	if state.NextWorkerEpoch != 13 {
+		t.Errorf("expected NextWorkerEpoch=13 (derived from max epoch 12 + 1), got %d", state.NextWorkerEpoch)
+	}
+}
+
+func TestSaveSwarm_RefusesToOverwriteCorruptFile(t *testing.T) {
+	store, dir := setupRepairTestStore(t)
+	projectID := "test-save-refuses-corrupt"
+	swarmPath := filepath.Join(dir, projectID+".swarm.json")
+	corruptContent := []byte(`{"version":1, "project_id": "trunc`)
+	if err := os.WriteFile(swarmPath, corruptContent, 0o644); err != nil {
+		t.Fatalf("write corrupt swarm file: %v", err)
+	}
+
+	state := NewSwarmState(projectID, 2)
+	err := store.SaveSwarm(state)
+	if err == nil {
+		t.Fatal("expected SaveSwarm to refuse overwriting corrupt file, got nil")
+	}
+	if !strings.Contains(err.Error(), "corrupt") {
+		t.Errorf("expected corruption error message, got: %v", err)
+	}
+
+	after, readErr := os.ReadFile(swarmPath)
+	if readErr != nil {
+		t.Fatalf("read swarm file: %v", readErr)
+	}
+	if string(after) != string(corruptContent) {
+		t.Fatalf("SaveSwarm overwrote corrupt file: got %q, want %q", string(after), string(corruptContent))
 	}
 }
 

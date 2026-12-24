@@ -525,3 +525,57 @@ func TestAccounting_SchemaMigration_BackwardCompatibility(t *testing.T) {
 		t.Error("expected nil ActiveReservation")
 	}
 }
+
+func TestAccounting_ReconcileTurnUsage_RejectsNegativeAndUnreservedTurns(t *testing.T) {
+	dir := t.TempDir()
+	store := task.NewStore(dir)
+
+	pt := task.NewTaskWithID("task-reconcile-bounds", "Bounds Test", "Reject negative/unreserved turns")
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+
+	lease, _, err := store.StartRun(context.Background(), pt.ID, "run-bounds-1", task.LockOptions{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	defer lease.Release()
+
+	res, err := store.ReserveNextTurnIteration(context.Background(), lease)
+	if err != nil {
+		t.Fatalf("ReserveNextTurnIteration: %v", err)
+	}
+	if res.TurnIndex != 1 {
+		t.Fatalf("TurnIndex = %d, want 1", res.TurnIndex)
+	}
+
+	// Negative prompt tokens
+	if _, err := store.ReconcileTurnUsage(context.Background(), lease, 1, -1, 10, time.Millisecond, false); err == nil {
+		t.Error("expected error for negative promptTokens")
+	}
+	// Negative completion tokens
+	if _, err := store.ReconcileTurnUsage(context.Background(), lease, 1, 10, -5, time.Millisecond, false); err == nil {
+		t.Error("expected error for negative completionTokens")
+	}
+	// Negative duration
+	if _, err := store.ReconcileTurnUsage(context.Background(), lease, 1, 10, 10, -time.Millisecond, false); err == nil {
+		t.Error("expected error for negative duration")
+	}
+
+	// turnIndex > run.TurnsReserved (2 > 1)
+	if _, err := store.ReconcileTurnUsage(context.Background(), lease, 2, 10, 10, time.Millisecond, false); err == nil {
+		t.Error("expected error for turnIndex > TurnsReserved")
+	}
+
+	// Verify no state mutation occurred from rejected calls.
+	disk, err := store.Load(pt.ID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	if disk.Runs[0].LastReconciledTurn != 0 {
+		t.Errorf("LastReconciledTurn = %d, want 0", disk.Runs[0].LastReconciledTurn)
+	}
+	if disk.Usage.TotalTokens != 0 {
+		t.Errorf("TotalTokens = %d, want 0", disk.Usage.TotalTokens)
+	}
+}

@@ -854,3 +854,60 @@ func TestWorkspaceWalker_SafeOpening_FIFOReplacement(t *testing.T) {
 		t.Error("expected HasUnsafeEntries = true, got false")
 	}
 }
+
+func TestWorkspaceWalker_DoubleDotPrefixNameNotFlaggedUnsafe(t *testing.T) {
+	wsDir := t.TempDir()
+	dotdotFile := filepath.Join(wsDir, "..config")
+	if err := os.WriteFile(dotdotFile, []byte("legit config"), 0o644); err != nil {
+		t.Fatalf("write ..config: %v", err)
+	}
+
+	res, err := task.WalkWorkspace(context.Background(), wsDir, task.DefaultWalkOptions())
+	if err != nil {
+		t.Fatalf("WalkWorkspace failed: %v", err)
+	}
+
+	if res.HasUnsafeEntries {
+		t.Fatalf("expected HasUnsafeEntries=false for ..config inside workspace, got true (reason: %s)", res.UnsafeReason)
+	}
+	if rec, ok := res.Files["..config"]; !ok || rec.State != task.StatePreserved {
+		t.Errorf("expected ..config to be preserved in Files, got ok=%v rec=%+v", ok, rec)
+	}
+}
+
+func TestWorkspaceWalker_DanglingRelativeSymlinkViaExternalDir(t *testing.T) {
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Create symlink ext_dir -> outsideDir
+	extDirLink := filepath.Join(wsDir, "ext_dir")
+	if err := os.Symlink(outsideDir, extDirLink); err != nil {
+		t.Skipf("os.Symlink unavailable on this environment: %v", err)
+	}
+
+	// Create dangling relative symlink link -> ext_dir/a/b/missing
+	danglingTarget := filepath.Join("ext_dir", "a", "b", "missing")
+	danglingLink := filepath.Join(wsDir, "dangling_link")
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		t.Skipf("os.Symlink unavailable for dangling link: %v", err)
+	}
+
+	res, err := task.WalkWorkspace(context.Background(), wsDir, task.DefaultWalkOptions())
+	if err != nil {
+		t.Fatalf("WalkWorkspace failed: %v", err)
+	}
+
+	rec, ok := res.Files["dangling_link"]
+	if !ok {
+		t.Fatal("expected dangling_link in inventory Files map")
+	}
+	if !rec.IsSymlink {
+		t.Errorf("expected dangling_link IsSymlink=true, got %+v", rec)
+	}
+	if !strings.Contains(rec.Error, "escapes") {
+		t.Errorf("expected dangling_link error to mention workspace escape, got %q", rec.Error)
+	}
+	if !res.HasUnsafeEntries {
+		t.Error("expected HasUnsafeEntries=true for dangling relative symlink through external dir")
+	}
+}

@@ -648,3 +648,157 @@ func TestStore_CancelTask_Irreversible(t *testing.T) {
 		t.Errorf("expected ErrTerminalTask enqueuing on cancelled task, got: %v", err)
 	}
 }
+
+func TestStore_SteeringWithLease_RejectsStaleAndWrongRunLease(t *testing.T) {
+	tasksDir := filepath.Join(t.TempDir(), "tasks")
+	store := task.NewStore(tasksDir)
+
+	pt := task.NewTask("task-steering-lease", "Lease-bound steering test")
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save task: %v", err)
+	}
+
+	d, err := store.EnqueueSteering(context.Background(), pt.ID, "stay focused")
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	// Nil lease rejected on all three methods.
+	if _, err := store.ClaimPendingSteeringWithLease(context.Background(), nil, "run-1"); err == nil {
+		t.Error("expected ClaimPendingSteeringWithLease(nil) to fail")
+	}
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), nil, []string{d.ID}, time.Now()); err == nil {
+		t.Error("expected RecordSteeringInjectedWithLease(nil) to fail")
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), nil, []string{d.ID}); err == nil {
+		t.Error("expected AcknowledgeSteeringWithLease(nil) to fail")
+	}
+
+	// Acquire valid lease for run-owner-1 and claim directive.
+	lease1, _, err := store.StartRun(context.Background(), pt.ID, "run-owner-1", task.LockOptions{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("StartRun 1: %v", err)
+	}
+	claimed, err := store.ClaimPendingSteeringWithLease(context.Background(), lease1, "run-wrong")
+	if err == nil {
+		t.Fatal("expected mismatched runID on ClaimPendingSteeringWithLease to fail")
+	}
+	claimed, err = store.ClaimPendingSteeringWithLease(context.Background(), lease1, "run-owner-1")
+	if err != nil {
+		t.Fatalf("ClaimPendingSteeringWithLease(lease1): %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].ID != d.ID {
+		t.Fatalf("expected 1 claimed directive %s, got %+v", d.ID, claimed)
+	}
+
+	// Record injected and ack succeed with owning lease.
+	now := time.Now().UTC()
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), lease1, []string{d.ID}, now); err != nil {
+		t.Fatalf("RecordSteeringInjectedWithLease(lease1): %v", err)
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), lease1, []string{d.ID}); err != nil {
+		t.Fatalf("AcknowledgeSteeringWithLease(lease1): %v", err)
+	}
+
+	// Release lease1; stale lease must be rejected.
+	if err := lease1.Release(); err != nil {
+		t.Fatalf("release lease1: %v", err)
+	}
+	if _, err := store.ClaimPendingSteeringWithLease(context.Background(), lease1, "run-owner-1"); err == nil {
+		t.Error("expected stale lease claim to fail")
+	}
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), lease1, []string{d.ID}, now); err == nil {
+		t.Error("expected stale lease RecordSteeringInjected to fail")
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), lease1, []string{d.ID}); err == nil {
+		t.Error("expected stale lease AcknowledgeSteering to fail")
+	}
+
+	// Second run must NOT be able to record injected or ack directive owned by run-owner-1.
+	lease2, _, err := store.StartRun(context.Background(), pt.ID, "run-owner-2", task.LockOptions{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("StartRun 2: %v", err)
+	}
+	defer lease2.Release()
+
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), lease2, []string{d.ID}, now); err == nil {
+		t.Error("expected wrong-run lease RecordSteeringInjectedWithLease to fail")
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), lease2, []string{d.ID}); err == nil {
+		t.Error("expected wrong-run lease AcknowledgeSteeringWithLease to fail")
+	}
+}
+
+func TestStore_SteeringWithLease_RejectsStaleWorkerEpochOnDisk(t *testing.T) {
+	tasksDir := filepath.Join(t.TempDir(), "tasks")
+	store := task.NewStore(tasksDir)
+
+	pt := task.NewTask("task-steering-epoch", "Test worker lease epoch fencing")
+	pt.Status = task.TaskRunning
+	if err := store.Save(pt); err != nil {
+		t.Fatalf("save initial task: %v", err)
+	}
+	d, err := store.EnqueueSteering(context.Background(), pt.ID, "keep fencing tight")
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	wl, err := store.AcquireWorkerLease(context.Background(), pt.ID, "step-1", "w-1", task.LockOptions{
+		Timeout:          2 * time.Second,
+		RunID:            "run-w-1",
+		WorkerInstanceID: "wi-1",
+		AssignmentID:     "assign-1",
+		WorkerEpoch:      1,
+	})
+	if err != nil {
+		t.Fatalf("AcquireWorkerLease: %v", err)
+	}
+	defer wl.Release()
+
+	if _, err := store.StartWorkerRun(context.Background(), wl, "sess-1", "step-1"); err != nil {
+		t.Fatalf("StartWorkerRun: %v", err)
+	}
+
+	// Simulate on-disk epoch advancement (superseded worker epoch).
+	loaded, err := store.Load(pt.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	loaded.Runs[0].WorkerEpoch = 2
+	if err := store.Save(loaded); err != nil {
+		t.Fatalf("Save bumped epoch: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if _, err := store.ClaimPendingSteeringWithLease(context.Background(), wl, "run-w-1"); err == nil {
+		t.Error("expected stale worker epoch ClaimPendingSteeringWithLease to fail")
+	}
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), wl, []string{d.ID}, now); err == nil {
+		t.Error("expected stale worker epoch RecordSteeringInjectedWithLease to fail")
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), wl, []string{d.ID}); err == nil {
+		t.Error("expected stale worker epoch AcknowledgeSteeringWithLease to fail")
+	}
+
+	// Restore epoch but move ActiveRunID to a different run while run-w-1 remains unclosed.
+	loaded, err = store.Load(pt.ID)
+	if err != nil {
+		t.Fatalf("Load for ActiveRunID move: %v", err)
+	}
+	loaded.Runs[0].WorkerEpoch = 1
+	loaded.ActiveRunID = "run-w-2"
+	loaded.Steering[0].Status = task.SteeringDelivered
+	loaded.Steering[0].RunID = "run-w-1"
+	if err := store.Save(loaded); err != nil {
+		t.Fatalf("Save moved ActiveRunID: %v", err)
+	}
+	if _, err := store.ClaimPendingSteeringWithLease(context.Background(), wl, "run-w-1"); err == nil {
+		t.Error("expected superseded ActiveRunID ClaimPendingSteeringWithLease to fail")
+	}
+	if err := store.RecordSteeringInjectedWithLease(context.Background(), wl, []string{d.ID}, now); err == nil {
+		t.Error("expected superseded ActiveRunID RecordSteeringInjectedWithLease to fail")
+	}
+	if err := store.AcknowledgeSteeringWithLease(context.Background(), wl, []string{d.ID}); err == nil {
+		t.Error("expected superseded ActiveRunID AcknowledgeSteeringWithLease to fail")
+	}
+}

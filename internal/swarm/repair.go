@@ -127,28 +127,68 @@ func (s *Store) RepairSwarm(ctx context.Context, projectID string, dryRun bool) 
 
 	swarmSynthesized := false
 	if swarmErr != nil {
-		finding := RepairFinding{
-			Code:        "MISSING_SWARM_STATE",
-			Severity:    SeverityWarning,
-			Description: fmt.Sprintf("Swarm state is missing or corrupt: %v", swarmErr),
-			CanAutoFix:  true,
-		}
-		if dryRun {
-			finding.SkippedFix = true
-			finding.FixNote = "Would synthesize minimal SwarmState (run 'ff swarm resume' to restart)"
-			state = NewSwarmState(projectID, 3)
-		} else {
-			state = NewSwarmState(projectID, 3)
-			if err := s.SaveSwarm(state); err != nil {
-				finding.FixNote = fmt.Sprintf("Failed to synthesize swarm state: %v", err)
-			} else {
-				finding.Fixed = true
-				finding.FixNote = "Synthesized minimal SwarmState; run 'ff swarm resume' to restart"
-				report.Repaired = true
-				swarmSynthesized = true
+		if !errors.Is(swarmErr, ErrProjectNotFound) {
+			finding := RepairFinding{
+				Code:        "CORRUPT_SWARM_STATE",
+				Severity:    SeverityCritical,
+				Description: fmt.Sprintf("Swarm state is corrupt or unreadable: %v", swarmErr),
+				CanAutoFix:  true,
 			}
+			if dryRun {
+				finding.SkippedFix = true
+				finding.FixNote = "Would back up corrupt swarm state and synthesize recovery SwarmState with derived NextWorkerEpoch (run 'ff swarm resume' to restart)"
+				report.Findings = append(report.Findings, finding)
+				return report, nil
+			}
+			swarmPath, pathErr := s.SwarmPath(projectID)
+			if pathErr != nil {
+				finding.FixNote = fmt.Sprintf("Failed to resolve swarm state path for backup: %v", pathErr)
+				report.Findings = append(report.Findings, finding)
+				return report, pathErr
+			}
+			backupPath := fmt.Sprintf("%s.corrupt.%d", swarmPath, time.Now().UnixNano())
+			if err := os.Rename(swarmPath, backupPath); err != nil {
+				finding.FixNote = fmt.Sprintf("Failed to back up corrupt swarm state to %s: %v", filepath.Base(backupPath), err)
+				report.Findings = append(report.Findings, finding)
+				return report, fmt.Errorf("backing up corrupt swarm state: %w", err)
+			}
+			state = NewSwarmState(projectID, 3)
+			state.NextWorkerEpoch = deriveNextWorkerEpochFromTask(pt)
+			if err := s.SaveSwarm(state); err != nil {
+				finding.FixNote = fmt.Sprintf("Backed up corrupt swarm state to %s, but failed to synthesize recovery state: %v", filepath.Base(backupPath), err)
+				report.Findings = append(report.Findings, finding)
+				return report, fmt.Errorf("saving synthesized swarm state: %w", err)
+			}
+			finding.Fixed = true
+			finding.FixNote = fmt.Sprintf("Backed up corrupt swarm state to %s and synthesized recovery SwarmState (next_worker_epoch=%d); run 'ff swarm resume' to restart", filepath.Base(backupPath), state.NextWorkerEpoch)
+			report.Repaired = true
+			swarmSynthesized = true
+			report.Findings = append(report.Findings, finding)
+		} else {
+			finding := RepairFinding{
+				Code:        "MISSING_SWARM_STATE",
+				Severity:    SeverityWarning,
+				Description: fmt.Sprintf("Swarm state is missing: %v", swarmErr),
+				CanAutoFix:  true,
+			}
+			if dryRun {
+				finding.SkippedFix = true
+				finding.FixNote = "Would synthesize minimal SwarmState (run 'ff swarm resume' to restart)"
+				state = NewSwarmState(projectID, 3)
+			} else {
+				state = NewSwarmState(projectID, 3)
+				state.NextWorkerEpoch = deriveNextWorkerEpochFromTask(pt)
+				if err := s.SaveSwarm(state); err != nil {
+					finding.FixNote = fmt.Sprintf("Failed to synthesize swarm state: %v", err)
+				} else {
+					finding.Fixed = true
+					finding.FixNote = "Synthesized minimal SwarmState; run 'ff swarm resume' to restart"
+					report.Repaired = true
+					swarmSynthesized = true
+				}
+			}
+			report.Findings = append(report.Findings, finding)
 		}
-		report.Findings = append(report.Findings, finding)
 	}
 
 	if state == nil {
@@ -238,6 +278,23 @@ func (s *Store) RepairSwarm(ctx context.Context, projectID string, dryRun bool) 
 	}
 
 	return report, nil
+}
+
+func deriveNextWorkerEpochFromTask(pt *task.PersistentTask) int64 {
+	var maxEpoch int64
+	if pt != nil {
+		for _, run := range pt.Runs {
+			if run.WorkerEpoch > maxEpoch {
+				maxEpoch = run.WorkerEpoch
+			}
+		}
+		for _, step := range pt.Steps {
+			if step.WorkerEpoch > maxEpoch {
+				maxEpoch = step.WorkerEpoch
+			}
+		}
+	}
+	return maxEpoch + 1
 }
 
 func (s *Store) loadSwarmForRepair(projectID string) (*SwarmState, error) {

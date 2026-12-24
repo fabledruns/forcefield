@@ -327,10 +327,10 @@ func (w *WorkspaceWalker) Walk(ctx context.Context, workspaceRoot string) (*Walk
 
 		// Calculate normalized relative path
 		relPath, relErr := filepath.Rel(rootAbs, path)
-		if relErr != nil || strings.HasPrefix(relPath, "..") {
+		if relErr != nil || isParentEscape(relPath) {
 			// Try relative to rootResolved
 			relPath, relErr = filepath.Rel(rootResolved, path)
-			if relErr != nil || strings.HasPrefix(relPath, "..") {
+			if relErr != nil || isParentEscape(relPath) {
 				res.HasUnsafeEntries = true
 				res.UnsafeReason = fmt.Sprintf("path %s escapes workspace root %s", path, rootAbs)
 				return nil
@@ -519,24 +519,13 @@ func (w *WorkspaceWalker) Walk(ctx context.Context, workspaceRoot string) (*Walk
 			if rawTarget != "" {
 				var targetAbs string
 				if filepath.IsAbs(rawTarget) {
-					targetAbs = filepath.Clean(rawTarget)
-					if resolved, err := filepath.EvalSymlinks(targetAbs); err == nil {
-						targetAbs = resolved
-					} else if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(targetAbs)); err == nil {
-						targetAbs = filepath.Join(resolvedDir, filepath.Base(targetAbs))
-					}
+					targetAbs = resolveDeepestPath(rawTarget)
 				} else {
-					parentDir := filepath.Dir(path)
-					if resolvedDir, err := filepath.EvalSymlinks(parentDir); err == nil {
-						parentDir = resolvedDir
-					}
-					targetAbs = filepath.Clean(filepath.Join(parentDir, rawTarget))
-					if resolved, err := filepath.EvalSymlinks(targetAbs); err == nil {
-						targetAbs = resolved
-					}
+					parentDir := resolveDeepestPath(filepath.Dir(path))
+					targetAbs = resolveDeepestPath(filepath.Join(parentDir, rawTarget))
 				}
 				targetRel, tErr := filepath.Rel(rootResolved, targetAbs)
-				if tErr != nil || strings.HasPrefix(targetRel, "..") {
+				if tErr != nil || isParentEscape(targetRel) {
 					isExternal = true
 				}
 			}
@@ -783,5 +772,34 @@ func (res *WalkResult) ApplyToSnapshot(snap *WorkspaceSnapshot) {
 		// Rollback remains false until Phase 3.2B/3.3 blob capture and verification completes.
 		snap.RollbackEligible = false
 		snap.IneligibleReason = "content blobs not yet captured (Phase 3.2B deferred)"
+	}
+}
+
+func isParentEscape(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveDeepestPath resolves the deepest existing ancestor of p via
+// filepath.EvalSymlinks and rejoins any missing trailing path components.
+func resolveDeepestPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	var suffix []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
 	}
 }

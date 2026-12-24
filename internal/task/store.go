@@ -1494,6 +1494,10 @@ func (s *Store) ReconcileTurnUsage(
 	if turnIndex <= 0 {
 		return nil, fmt.Errorf("invalid turn index %d: must be positive", turnIndex)
 	}
+	if promptTokens < 0 || completionTokens < 0 || duration < 0 {
+		return nil, fmt.Errorf("invalid turn usage for turn %d: prompt_tokens=%d completion_tokens=%d duration=%s must be non-negative",
+			turnIndex, promptTokens, completionTokens, duration)
+	}
 	taskID := lease.TaskID()
 	runID := lease.RunID()
 
@@ -1523,6 +1527,11 @@ func (s *Store) ReconcileTurnUsage(
 	// Idempotency check: already reconciled turns are no-ops
 	if turnIndex <= run.LastReconciledTurn {
 		return t, nil
+	}
+
+	if turnIndex > run.TurnsReserved {
+		return nil, fmt.Errorf("turn index %d exceeds reserved turns %d for run %s",
+			turnIndex, run.TurnsReserved, runID)
 	}
 
 	// If an active un-reconciled reservation exists for this run, verify turnIndex matches.
@@ -1859,9 +1868,80 @@ func (s *Store) GetPendingSteering(ctx context.Context, taskID string) ([]Steeri
 
 // ClaimPendingSteering atomically transitions pending and unacknowledged delivered directives
 // to SteeringDelivered, associating them with the active RunID.
+// For callers holding an execution lease, prefer ClaimPendingSteeringWithLease, which
+// enforces lease validity and run ownership.
 // Invariant: Leaves InjectedAt unset (nil); InjectedAt is recorded when directives are
 // actually inserted into model context before provider dispatch (see RecordSteeringInjected).
 func (s *Store) ClaimPendingSteering(ctx context.Context, taskID, runID string) ([]SteeringRecord, error) {
+	return s.claimPendingSteering(ctx, taskID, runID, nil)
+}
+
+// ClaimPendingSteeringWithLease claims pending steering directives only when backed by a
+// valid execution lease whose RunID matches runID and whose epoch/identity matches disk state.
+func (s *Store) ClaimPendingSteeringWithLease(ctx context.Context, lease Lease, runID string) ([]SteeringRecord, error) {
+	if lease == nil || !lease.IsValid() {
+		return nil, errors.New("valid execution lease required to claim steering")
+	}
+	cleanRunID := strings.TrimSpace(runID)
+	if cleanRunID == "" {
+		cleanRunID = lease.RunID()
+	} else if cleanRunID != lease.RunID() {
+		return nil, fmt.Errorf("steering claim runID %q does not match lease runID %q", cleanRunID, lease.RunID())
+	}
+	return s.claimPendingSteering(ctx, lease.TaskID(), cleanRunID, lease)
+}
+
+// verifyTaskLease validates that a non-nil lease still matches the on-disk task
+// ownership and fencing epoch under the Tier 1 data lock.
+func verifyTaskLease(t *PersistentTask, lease Lease) error {
+	if lease == nil {
+		return nil
+	}
+	if !lease.IsValid() {
+		return errors.New("execution lease is no longer valid")
+	}
+	leaseRunID := lease.RunID()
+	if t.ActiveRunID != "" && t.ActiveRunID != leaseRunID {
+		return fmt.Errorf("task %s is owned by active run %s, not lease run %s", t.ID, t.ActiveRunID, leaseRunID)
+	}
+	if wl, ok := lease.(*WorkerLease); ok {
+		for i := range t.Runs {
+			if t.Runs[i].RunID != leaseRunID {
+				continue
+			}
+			rec := &t.Runs[i]
+			if !rec.CompletedAt.IsZero() {
+				return fmt.Errorf("%w: worker lease run %s is already closed", ErrRunClosed, leaseRunID)
+			}
+			if rec.WorkerEpoch != wl.WorkerEpoch() {
+				return fmt.Errorf("worker lease epoch %d does not match persisted epoch %d for run %s",
+					wl.WorkerEpoch(), rec.WorkerEpoch, leaseRunID)
+			}
+			if rec.WorkerID != wl.WorkerID() {
+				return fmt.Errorf("worker lease id %q does not match persisted id %q for run %s",
+					wl.WorkerID(), rec.WorkerID, leaseRunID)
+			}
+			if rec.WorkerInstanceID != wl.WorkerInstanceID() {
+				return fmt.Errorf("worker lease instance %q does not match persisted instance %q for run %s",
+					wl.WorkerInstanceID(), rec.WorkerInstanceID, leaseRunID)
+			}
+			if rec.AssignmentID != wl.AssignmentID() {
+				return fmt.Errorf("worker lease assignment %q does not match persisted assignment %q for run %s",
+					wl.AssignmentID(), rec.AssignmentID, leaseRunID)
+			}
+			return nil
+		}
+		return nil
+	}
+	for i := range t.Runs {
+		if t.Runs[i].RunID == leaseRunID && !t.Runs[i].CompletedAt.IsZero() {
+			return fmt.Errorf("%w: lease run %s is already closed", ErrRunClosed, leaseRunID)
+		}
+	}
+	return nil
+}
+
+func (s *Store) claimPendingSteering(ctx context.Context, taskID, runID string, lease Lease) ([]SteeringRecord, error) {
 	if !validID(taskID) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
 	}
@@ -1879,6 +1959,10 @@ func (s *Store) ClaimPendingSteering(ctx context.Context, taskID, runID string) 
 	t, err := s.Load(taskID)
 	if err != nil {
 		return nil, fmt.Errorf("loading task %s to claim steering: %w", taskID, err)
+	}
+
+	if err := verifyTaskLease(t, lease); err != nil {
+		return nil, err
 	}
 
 	// Execution lease ownership check: do not allow a run to claim or recover directives
@@ -1926,6 +2010,19 @@ func (s *Store) ClaimPendingSteering(ctx context.Context, taskID, runID string) 
 // and inserted into the model message context for this turn. It does NOT guarantee
 // provider network receipt (which is proved by turn completion and AcknowledgeSteering).
 func (s *Store) RecordSteeringInjected(ctx context.Context, taskID string, directiveIDs []string, injectedAt time.Time) error {
+	return s.recordSteeringInjected(ctx, taskID, directiveIDs, injectedAt, "", nil)
+}
+
+// RecordSteeringInjectedWithLease records InjectedAt only when backed by a valid execution
+// lease matching on-disk epoch/identity and every targeted directive belongs to lease.RunID().
+func (s *Store) RecordSteeringInjectedWithLease(ctx context.Context, lease Lease, directiveIDs []string, injectedAt time.Time) error {
+	if lease == nil || !lease.IsValid() {
+		return errors.New("valid execution lease required to record steering injection")
+	}
+	return s.recordSteeringInjected(ctx, lease.TaskID(), directiveIDs, injectedAt, lease.RunID(), lease)
+}
+
+func (s *Store) recordSteeringInjected(ctx context.Context, taskID string, directiveIDs []string, injectedAt time.Time, expectedRunID string, lease Lease) error {
 	if !validID(taskID) {
 		return fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
 	}
@@ -1955,9 +2052,17 @@ func (s *Store) RecordSteeringInjected(ctx context.Context, taskID string, direc
 		return fmt.Errorf("loading task %s to record steering injection: %w", taskID, err)
 	}
 
+	if err := verifyTaskLease(t, lease); err != nil {
+		return err
+	}
+
 	updatedCount := 0
 	for i := range t.Steering {
 		if _, ok := targets[t.Steering[i].ID]; ok {
+			if expectedRunID != "" && t.Steering[i].RunID != expectedRunID {
+				return fmt.Errorf("directive %s belongs to run %q, not lease run %q",
+					t.Steering[i].ID, t.Steering[i].RunID, expectedRunID)
+			}
 			ts := injectedAt.UTC()
 			t.Steering[i].InjectedAt = &ts
 			updatedCount++
@@ -1981,6 +2086,20 @@ func (s *Store) RecordSteeringInjected(ctx context.Context, taskID string, direc
 // 3. Sets AcknowledgedAt timestamp on transitioned records.
 // 4. Sets InjectedAt if it was not already set.
 func (s *Store) AcknowledgeSteering(ctx context.Context, taskID string, directiveIDs []string) error {
+	return s.acknowledgeSteering(ctx, taskID, directiveIDs, "", nil)
+}
+
+// AcknowledgeSteeringWithLease marks specified directives as SteeringAcknowledged only when
+// backed by a valid execution lease matching on-disk epoch/identity and every targeted directive
+// belongs to lease.RunID().
+func (s *Store) AcknowledgeSteeringWithLease(ctx context.Context, lease Lease, directiveIDs []string) error {
+	if lease == nil || !lease.IsValid() {
+		return errors.New("valid execution lease required to acknowledge steering")
+	}
+	return s.acknowledgeSteering(ctx, lease.TaskID(), directiveIDs, lease.RunID(), lease)
+}
+
+func (s *Store) acknowledgeSteering(ctx context.Context, taskID string, directiveIDs []string, expectedRunID string, lease Lease) error {
 	if !validID(taskID) {
 		return fmt.Errorf("%w: %q", ErrInvalidTaskID, taskID)
 	}
@@ -2010,10 +2129,18 @@ func (s *Store) AcknowledgeSteering(ctx context.Context, taskID string, directiv
 		return fmt.Errorf("loading task %s to acknowledge steering: %w", taskID, err)
 	}
 
+	if err := verifyTaskLease(t, lease); err != nil {
+		return err
+	}
+
 	now := time.Now().UTC()
 	updatedCount := 0
 	for i := range t.Steering {
 		if _, ok := targets[t.Steering[i].ID]; ok {
+			if expectedRunID != "" && t.Steering[i].RunID != expectedRunID {
+				return fmt.Errorf("directive %s belongs to run %q, not lease run %q",
+					t.Steering[i].ID, t.Steering[i].RunID, expectedRunID)
+			}
 			if t.Steering[i].Status != SteeringAcknowledged {
 				t.Steering[i].Status = SteeringAcknowledged
 				ackAt := now

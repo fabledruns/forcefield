@@ -877,8 +877,9 @@ func TestTaskStore_ReconcileTurnUsage_Validation(t *testing.T) {
 	defer lease.Release()
 
 	pt.Runs = append(pt.Runs, task.TaskRunRecord{
-		RunID:     "run-1",
-		StartedAt: time.Now(),
+		RunID:         "run-1",
+		StartedAt:     time.Now(),
+		TurnsReserved: 2,
 	})
 	pt.ActiveReservation = &task.TurnReservation{
 		RunID:     "run-1",

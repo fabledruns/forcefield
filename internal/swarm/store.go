@@ -223,16 +223,17 @@ func (s *Store) SaveSwarm(state *SwarmState) error {
 		return err
 	}
 
-	// Refuse to overwrite a future version on disk
+	// Refuse to overwrite a corrupt or future-version file on disk.
 	if existingData, err := os.ReadFile(path); err == nil {
 		var probe struct {
 			Version int `json:"version"`
 		}
-		if jsonErr := json.Unmarshal(existingData, &probe); jsonErr == nil {
-			if probe.Version > CurrentSwarmSchemaVersion {
-				return fmt.Errorf("%w: existing file has future version %d, refusing to overwrite",
-					ErrUnsupportedVersion, probe.Version)
-			}
+		if jsonErr := json.Unmarshal(existingData, &probe); jsonErr != nil {
+			return fmt.Errorf("existing swarm file %s is corrupt (%v); refusing to overwrite",
+				path, jsonErr)
+		} else if probe.Version > CurrentSwarmSchemaVersion {
+			return fmt.Errorf("%w: existing file has future version %d, refusing to overwrite",
+				ErrUnsupportedVersion, probe.Version)
 		}
 	}
 

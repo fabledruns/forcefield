@@ -1583,4 +1583,30 @@ func TestEditFile_ReviewFindings_Suite(t *testing.T) {
 			t.Errorf("file modified despite failure;\ngot:\n%q\nwant:\n%q", string(got), initial)
 		}
 	})
+
+	// 15. Non-ErrNotExist errors from ResolveWithinWorkspace are not masked as missing file
+	t.Run("ResolveError_NotMaskedAsMissingFile", func(t *testing.T) {
+		dir := t.TempDir()
+		badPath := filepath.Join(dir, "bad\x00path.txt")
+
+		tool := NewEditFileWithPolicy(sandbox.Policy{Workspace: dir})
+		res, err := tool.Execute(context.Background(), map[string]any{
+			"path": badPath,
+			"edits": []any{
+				map[string]any{
+					"search":  "a",
+					"replace": "b",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatal("expected error for invalid path")
+		}
+		if strings.Contains(res.Content, "use write_file to create new files") {
+			t.Errorf("expected real error instead of missing-file message, got: %s", res.Content)
+		}
+	})
 }
