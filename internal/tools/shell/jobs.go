@@ -329,13 +329,7 @@ func (r *JobRegistry) Start(ctx context.Context, command, cwd string, env []stri
 		waitErr := cmd.Wait()
 		// Bounded drain so an inherited pipe handle cannot wedge the
 		// reaper; then close readers to unblock the streamers.
-		select {
-		case <-pipesFinished:
-		case <-time.After(waitDelay):
-			_ = stdoutReader.Close()
-			_ = stderrReader.Close()
-			<-pipesFinished
-		}
+		drainPipes(pipesFinished, stdoutReader, stderrReader, waitDelay)
 		_ = stdoutReader.Close()
 		_ = stderrReader.Close()
 		code := 0

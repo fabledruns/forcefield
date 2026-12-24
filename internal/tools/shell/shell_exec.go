@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -241,13 +242,7 @@ func (s *Shell) ExecuteStream(ctx context.Context, args map[string]any, onChunk 
 	// that retained an inherited pipe handle. Closing the read ends also
 	// unblocks streamPipe, allowing the result to return after cancellation
 	// or after a short bounded drain window on normal completion.
-	select {
-	case <-pipesFinished:
-	case <-time.After(waitDelay):
-		_ = stdoutReader.Close()
-		_ = stderrReader.Close()
-		<-pipesFinished
-	}
+	drainPipes(pipesFinished, stdoutReader, stderrReader, waitDelay)
 	_ = stdoutReader.Close()
 	_ = stderrReader.Close()
 	duration := time.Since(started)
@@ -383,4 +378,25 @@ func formatWorkspaceEscapeError(err error, cwd string) string {
 		"working directory %q is outside the allowed workspace (%v); Forcefield will not widen its scope — omit cwd or pass \".\" for the workspace root",
 		cwd, err,
 	)
+}
+
+// drainPipes waits up to delay for streamPipe goroutines to finish after
+// cmd.Wait returns. If a descendant holds a pipe write end open, it closes
+// both readers to unblock the goroutines and waits at most another delay
+// before returning so callers never hang indefinitely.
+func drainPipes(pipesFinished <-chan struct{}, stdoutReader, stderrReader io.Closer, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-pipesFinished:
+		return
+	case <-timer.C:
+		_ = stdoutReader.Close()
+		_ = stderrReader.Close()
+	}
+	timer.Reset(delay)
+	select {
+	case <-pipesFinished:
+	case <-timer.C:
+	}
 }

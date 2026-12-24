@@ -96,3 +96,62 @@ func TestShell_CancelLeavesNoOrphanedDescendants(t *testing.T) {
 		t.Errorf("heartbeat file grew after cancellation (%d -> %d bytes): grandchild survived the group kill", before, after)
 	}
 }
+
+// TestDrainPipes_BoundedWhenPipeNeverCloses verifies that drainPipes returns
+// in bounded time even if closing the readers does not unblock the pipe
+// goroutines (e.g., an inherited write end held open or a blocked callback).
+func TestDrainPipes_BoundedWhenPipeNeverCloses(t *testing.T) {
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	defer stdoutW.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+	defer stderrW.Close()
+
+	// Never close pipesFinished: simulates goroutines that fail to exit
+	// even after the readers are closed.
+	pipesFinished := make(chan struct{})
+	const delay = 40 * time.Millisecond
+
+	start := time.Now()
+	drainPipes(pipesFinished, stdoutR, stderrR, delay)
+	elapsed := time.Since(start)
+
+	if elapsed < delay {
+		t.Errorf("drainPipes returned too early (%s < %s)", elapsed, delay)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("drainPipes hung (%s); expected bounded wait ~%s", elapsed, 2*delay)
+	}
+}
+
+// TestDrainPipes_NormalCloseReturnsImmediately verifies that drainPipes
+// returns promptly without closing readers early when pipes drain normally.
+func TestDrainPipes_NormalCloseReturnsImmediately(t *testing.T) {
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	defer stdoutR.Close()
+	defer stdoutW.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+	defer stderrR.Close()
+	defer stderrW.Close()
+
+	pipesFinished := make(chan struct{})
+	close(pipesFinished)
+
+	start := time.Now()
+	drainPipes(pipesFinished, stdoutR, stderrR, 5*time.Second)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drainPipes waited %s on already-closed pipesFinished", elapsed)
+	}
+}

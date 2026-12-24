@@ -134,7 +134,6 @@ type server struct {
 	release process.ReleaseFunc
 	stdin   io.WriteCloser
 	stdoutR io.ReadCloser
-	stderrR io.ReadCloser
 
 	transport *Transport
 	client    *Client
@@ -611,6 +610,7 @@ func (s *server) spawn(exe, dir string, env []string) error {
 	// the explicit tree-termination lifecycle below (which kills the whole
 	// group/job, not just the direct child).
 	process.Configure(cmd)
+	cmd.WaitDelay = hostTerminateWait
 	cmd.Dir = dir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
@@ -637,7 +637,6 @@ func (s *server) spawn(exe, dir string, env []string) error {
 	s.release = release
 	s.stdin = stdin
 	s.stdoutR = stdout
-	s.stderrR = nil
 	s.exitedCh = make(chan struct{})
 	s.pumpDone = make(chan struct{})
 	s.mu.Unlock()
@@ -710,14 +709,52 @@ type serverStderrWriter struct {
 }
 
 func (w serverStderrWriter) Write(p []byte) (int, error) {
-	if len(p) > 0 {
-		w.s.stderrMu.Lock()
-		w.s.stderr = append(w.s.stderr, p...)
-		if len(w.s.stderr) > maxStderrBytes {
-			w.s.stderr = append([]byte(nil), w.s.stderr[len(w.s.stderr)-maxStderrBytes:]...)
-		}
-		w.s.stderrMu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
 	}
+	w.s.stderrMu.Lock()
+	if len(p) >= maxStderrBytes {
+		tail := p[len(p)-maxStderrBytes:]
+		if cap(w.s.stderr) < maxStderrBytes {
+			w.s.stderr = make([]byte, maxStderrBytes)
+		} else {
+			w.s.stderr = w.s.stderr[:maxStderrBytes]
+		}
+		copy(w.s.stderr, tail)
+	} else {
+		overflow := len(w.s.stderr) + len(p) - maxStderrBytes
+		if overflow > 0 {
+			keep := len(w.s.stderr) - overflow
+			if cap(w.s.stderr) < maxStderrBytes {
+				buf := make([]byte, maxStderrBytes)
+				copy(buf, w.s.stderr[overflow:])
+				copy(buf[keep:], p)
+				w.s.stderr = buf
+			} else {
+				copy(w.s.stderr, w.s.stderr[overflow:])
+				w.s.stderr = w.s.stderr[:keep]
+				w.s.stderr = append(w.s.stderr, p...)
+			}
+		} else {
+			newLen := len(w.s.stderr) + len(p)
+			if newLen > cap(w.s.stderr) {
+				bufCap := cap(w.s.stderr) * 2
+				if bufCap < newLen {
+					bufCap = newLen
+				}
+				if bufCap > maxStderrBytes {
+					bufCap = maxStderrBytes
+				}
+				buf := make([]byte, newLen, bufCap)
+				copy(buf, w.s.stderr)
+				copy(buf[len(w.s.stderr):], p)
+				w.s.stderr = buf
+			} else {
+				w.s.stderr = append(w.s.stderr, p...)
+			}
+		}
+	}
+	w.s.stderrMu.Unlock()
 	return len(p), nil
 }
 
@@ -792,9 +829,7 @@ func (s *server) shutdown(failed bool) {
 	release := s.release
 	s.release = nil
 	stdoutR := s.stdoutR
-	stderrR := s.stderrR
 	s.stdoutR = nil
-	s.stderrR = nil
 	tr := s.transport
 	s.mu.Unlock()
 	if release != nil {
@@ -804,9 +839,6 @@ func (s *server) shutdown(failed bool) {
 	// closed pipes, and both joins are bounded below.
 	if stdoutR != nil {
 		_ = stdoutR.Close()
-	}
-	if stderrR != nil {
-		_ = stderrR.Close()
 	}
 	if tr != nil {
 		waitChan(tr.Done(), hostTerminateWait)

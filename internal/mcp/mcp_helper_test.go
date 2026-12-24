@@ -61,6 +61,9 @@ func mcpHelperMain() int {
 	switch get("MCP_HELPER_MODE", "serve") {
 	case "heartbeat":
 		return mcpHeartbeat(get("MCP_HELPER_LOG", ""))
+	case "hold_stderr":
+		time.Sleep(5 * time.Second)
+		return 0
 	case "serve":
 		// Continue below.
 	default:
@@ -100,6 +103,19 @@ func mcpHelperMain() int {
 			return 9
 		}
 		sleepForever()
+		return 0
+	}
+	if get("MCP_HELPER_HOLD_STDERR", "") == "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMCPHelperProcess$")
+		cmd.Env = append([]string{}, "MCP_HELPER_PROCESS=1", "MCP_HELPER_MODE=hold_stderr")
+		cmd.Stdin = nil
+		cmd.Stdout = nil
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "spawn hold_stderr:", err)
+			return 9
+		}
+		fmt.Fprintln(os.Stderr, "parent exiting with stderr holder running")
 		return 0
 	}
 	if get("MCP_HELPER_IGNORE_STDIN", "") == "1" {

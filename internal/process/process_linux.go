@@ -29,6 +29,12 @@ func configurePlatform(cmd *exec.Cmd) {
 
 // Start launches cmd with the calling goroutine locked to its OS thread on Linux
 // so Pdeathsig binds deterministically during fork/exec, with guaranteed unlock.
+//
+// Deliberate Linux/Go trade-off: PR_SET_PDEATHSIG is per-OS-thread, so
+// unlocking returns the thread to Go's runtime pool (a later exit of that
+// recycled thread would deliver SIGKILL to the child). Keeping one OS thread
+// permanently locked per running child would waste OS threads for negligible
+// gain, since normal runtime threads live for the life of the process.
 func Start(cmd *exec.Cmd) error {
 	if cmd == nil {
 		return errors.New("process.Start: nil cmd")
