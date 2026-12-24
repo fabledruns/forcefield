@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -957,7 +958,7 @@ func ResolveEnvValueWithDir(projDir, name string) (value, source string, err err
 		if err != nil {
 			absPath = filepath.Clean(c)
 		}
-		key := strings.ToLower(filepath.Clean(absPath))
+		key := normalizePathKey(absPath)
 		if !seen[key] {
 			seen[key] = true
 			candidates = append(candidates, c)
@@ -1016,10 +1017,12 @@ func parseDotEnv(body string) (map[string]string, error) {
 	return values, nil
 }
 
-// Save writes config.yaml atomically (API keys never persisted).
+// Save writes the user-scoped config.yaml atomically (API keys never persisted).
+// It always targets UserPath() rather than Path() so user-level mutations can
+// never overwrite or leak global config into a repo-local .forcefield/config.yaml.
 // See docs/Config.md.
 func (c *Config) Save() error {
-	path, err := Path()
+	path, err := UserPath()
 	if err != nil {
 		return err
 	}
@@ -1368,6 +1371,15 @@ func validateRunLimits(prefix string, maxIter, maxCalls, maxFail, ctxWindow, ctx
 	return nil
 }
 
+func sortedKnownTools() string {
+	names := make([]string, 0, len(knownTools))
+	for name := range knownTools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
 func validateTools(entries map[string]ToolLimits) error {
 	for name, lim := range entries {
 		// Namespaced MCP tool overrides share the native limits
@@ -1375,13 +1387,13 @@ func validateTools(entries map[string]ToolLimits) error {
 		// is checked later at discovery time; limits can never disable
 		// validation, permissions, output bounds, or redaction.
 		if _, ok := knownTools[name]; !ok && !mcp.IsQualifiedToolName(name) {
-			return fmt.Errorf("tools.%s: unknown tool %q (available: add_project_memory, find_files, git, list_files, load_skill, pwd, read_file, search_code, search_files, secret_scan, shell, shell_job, update_task_state, write_file)", name, name)
+			return fmt.Errorf("tools.%s: unknown tool %q (available: %s)", name, name, sortedKnownTools())
 		}
 		if lim.MaxBytes < 0 {
-			return fmt.Errorf("tools.%s.max_bytes must be positive (got %d)", name, lim.MaxBytes)
+			return fmt.Errorf("tools.%s.max_bytes must not be negative (got %d)", name, lim.MaxBytes)
 		}
 		if lim.MaxLines < 0 {
-			return fmt.Errorf("tools.%s.max_lines must be positive (got %d)", name, lim.MaxLines)
+			return fmt.Errorf("tools.%s.max_lines must not be negative (got %d)", name, lim.MaxLines)
 		}
 		if math.IsNaN(lim.TimeoutSeconds) || lim.TimeoutSeconds < 0 || lim.TimeoutSeconds > 300 {
 			return fmt.Errorf("tools.%s.timeout_seconds must be between 0 and 300 (got %v)", name, lim.TimeoutSeconds)

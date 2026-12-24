@@ -1026,3 +1026,52 @@ func TestNativeExtractor_TableNestedLinkExtraction(t *testing.T) {
 		t.Errorf("Markdown table row corrupted: %s", doc.Markdown)
 	}
 }
+
+func TestNativeExtractor_RejectsUnsafeURLSchemes(t *testing.T) {
+	htmlInput := `<!DOCTYPE html>
+<html>
+<body>
+  <main>
+    <p><a href="vbscript:msgbox(1)">VB</a></p>
+    <p><a href="VbScript:Execute(1)">VBMixed</a></p>
+    <p><a href="  javascript:alert(1)">JS</a></p>
+    <p><a href="data:text/html,<script>alert(1)</script>">Data</a></p>
+    <p><a href="file:///etc/passwd">File</a></p>
+    <p><a href="java&#9;script:alert(1)">JSTab</a></p>
+    <p><a href="https://example.com/ok">HTTPS</a></p>
+    <p><a href="http://example.com/plain">HTTP</a></p>
+    <p><a href="/rel/path">Rel</a></p>
+    <p><a href="//cdn.example.com/a">SchemeRel</a></p>
+  </main>
+</body>
+</html>`
+
+	ex := web.NewNativeExtractor()
+	doc, err := ex.ExtractHTML(context.Background(), htmlInput, "https://example.com/base/", nil)
+	if err != nil {
+		t.Fatalf("ExtractHTML failed: %v", err)
+	}
+
+	got := make(map[string]string, len(doc.Links))
+	for _, l := range doc.Links {
+		got[l.Text] = l.URL
+	}
+
+	for _, blocked := range []string{"VB", "VBMixed", "JS", "Data", "File", "JSTab"} {
+		if u, ok := got[blocked]; ok {
+			t.Errorf("unsafe link %q should have been rejected, got %q", blocked, u)
+		}
+	}
+
+	want := map[string]string{
+		"HTTPS":     "https://example.com/ok",
+		"HTTP":      "http://example.com/plain",
+		"Rel":       "https://example.com/rel/path",
+		"SchemeRel": "https://cdn.example.com/a",
+	}
+	for text, wantURL := range want {
+		if got[text] != wantURL {
+			t.Errorf("link %q = %q, want %q", text, got[text], wantURL)
+		}
+	}
+}

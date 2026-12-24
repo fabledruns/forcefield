@@ -743,3 +743,42 @@ func TestPlaceholderEditedBecomesOrdinaryText(t *testing.T) {
 		t.Errorf("expected submission of verbatim edited text %q, got %+v", wantEdited, m.entries)
 	}
 }
+
+// TestDeletePlaceholderAroundCursorBounds verifies cursor boundary cases
+// (start-of-line backspace, end-of-line backspace, and end-of-line forward delete)
+// operate safely without out-of-bounds panics.
+func TestDeletePlaceholderAroundCursorBounds(t *testing.T) {
+	m := newTestModel()
+	next, _ := m.handleKey(pasteMsg(lines(3)))
+	m = next.(model)
+	tok := pastePlaceholder(3, 1)
+	if m.input.Value() != tok {
+		t.Fatalf("expected %q, got %q", tok, m.input.Value())
+	}
+
+	// Forward delete at end-of-line (col == len(lineRunes)) must return false safely.
+	if m.deletePlaceholderAroundCursor(true) {
+		t.Fatal("forward delete at end of line should not delete placeholder")
+	}
+	// Backspace at end-of-line (col == len(lineRunes)) must delete the entire placeholder.
+	if !m.deletePlaceholderAroundCursor(false) {
+		t.Fatal("backspace at end of line should delete placeholder")
+	}
+	if m.input.Value() != "" || len(m.pastes) != 0 {
+		t.Fatalf("expected empty input and store, got value=%q pastes=%v", m.input.Value(), m.pastes)
+	}
+
+	// Re-insert and move cursor to start-of-line (col == 0).
+	next, _ = m.handleKey(pasteMsg(lines(2)))
+	m = next.(model)
+	m.input.SetCursor(0)
+	if m.deletePlaceholderAroundCursor(false) {
+		t.Fatal("backspace at col 0 should not delete placeholder")
+	}
+	if !m.deletePlaceholderAroundCursor(true) {
+		t.Fatal("forward delete at col 0 should delete placeholder")
+	}
+	if m.input.Value() != "" || len(m.pastes) != 0 {
+		t.Fatalf("expected empty input and store after forward delete, got value=%q pastes=%v", m.input.Value(), m.pastes)
+	}
+}

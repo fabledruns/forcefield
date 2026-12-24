@@ -6,7 +6,117 @@ The format follows Keep a Changelog; versioning follows the project's published 
 
 ## [Unreleased]
 
-No unreleased code changes: `main` matches v1.5.2.
+Changes since `v1.7.0` on `main` (target: `v1.8.0`):
+
+### Added
+
+- **Babbage persistent tasks (`internal/task`)**: Persistent task type system, schemas, store CRUD, two-phase snapshot staging/rollback, workspace file walk and content-addressed blob storage, step-intent evaluation, anti-stall progress/macro-stall rules, DAG validation and readiness engine, failure diagnosis/root-cause classification, adaptive plan repair, turn-boundary steering queue, and three-tier advisory file locking (`<task-id>.lock`, `<task-id>.run.lock`, `<task-id>.<step-id>.worker.lock`).
+- **Native swarm orchestration & subprocess workers (`internal/swarm`, `internal/worker`)**: Multi-worker DAG scheduler, crash recovery, persistent swarm store and repair engine, typed IPC protocol v1 over bounded NDJSON stdio framing, supervised worker launcher, on-demand worker pool, parent-mediated persistence broker with lease fencing, and explicit `BuildWorkerEnv` allowlist.
+- **CLI & TUI lifecycle**: `ff task`, `ff swarm` (including repair and heartbeat overrides), `ff worker`, and `ff supervise` commands; cross-platform dual-SIGINT signal coordinator; centralized subprocess supervisor with descendant reaping and Linux `Pdeathsig` pinning; interactive task slash commands and dual Ctrl+C handling; budget-yield and paused exit codes.
+- **Nebius Token Factory provider**: Registered Nebius adapter and provider catalog entry (`internal/providers/nebius`).
+- **Workspace config discovery & runtime accounting**: Workspace config discovery with untrusted-field blocking, context-attached `TurnBudgeter` with serialized concurrent child reservations, turn-boundary steering injection, and session-to-task identity linking.
+
+### Security
+
+- Tightened untrusted workspace-local `.forcefield/config.yaml` merge rules (`mergeUntrustedWorkspaceConfig`) to block privileged fields (`permissions`, `mcp.servers`, `sandbox`, `model.endpoint`, `project_dir`, new/privileged `providers.*` fields, `agent.system_prompt`, `agents`, `tools`, `tracing.dir`, `orchestration.*`, `web.searxng_base_url`, `web.allowed_domains`, and clearing/shrinking `web.blocked_domains`).
+- `Config.Save()` now always targets user-global `UserPath()` (and `ff provider add`/`remove` load via `config.LoadUser()`) so user mutations cannot leak into or overwrite repo-local `.forcefield/config.yaml`.
+- Hardened `resolveURL` in native web extraction to allowlist `http`/`https`/relative schemes (rejecting `vbscript:`, `file:`, and malformed/obfuscated URLs).
+- Hardened `internal/tools/filesystem/sensitive.go` for extended-length Windows prefixes (`//?/`, `//./`, `UNC/`) and whole-component matching (`.aws`, `.azure`, `.gcloud`, `.kube`, `.docker`).
+- Enforced component-aware symlink containment in task snapshots (`isParentEscape` + `resolveDeepestPath`), strict NDJSON/broker decoding, and `verifyTaskLease` fencing under the Tier 1 data lock for steering operations.
+- Redacted `ff bench --json` stdout output via `sanitizeBenchResult` (`redact.Scrub`).
+
+### Fixed
+
+- Worker shutdown ordering: `ManagedWorker.Shutdown` waits for process exit (`<-m.done` with grace kill fallback) before closing `m.Client`, preventing Windows anonymous `os.Pipe()` deadlocks; launcher uses `os.Pipe()` for child stdout to avoid premature close on `Wait`.
+- Bounded `shell` pipe drains, `mcp` `WaitDelay`, and strictly bounded `serverStderrWriter` buffer capacity/length.
+- Fixed `SaveSwarm`/`RepairSwarm` failing closed on corrupt JSON instead of overwriting state, negative/unreserved turn reconciliation rejection, `Pool.Retire` waiting for in-flight `Acquire`, `Pool.CloseAll` honoring caller deadlines, non-blocking `broker_busy` replies, and single-slot Windows console control handler reuse.
+- Fixed `internal/bench/workspace.go` `copyFile` to propagate `out.Close()` errors, and `internal/tui/paste_placeholder.go` cursor bounds checks.
+- Fixed session orphaned tool-batch repair for ID-less tool calls, Ollama stream cancellation, MCP state resurrection/supervisor leaks, signal emergency-hook deadlock, and `shell` job timer race.
+- Fixed `cue/config.cue` drift (`brave_api_key_env`/`tavily_api_key_env`, `project_dir`, `"edit_file"`), `ResolveEnvValueWithDir` path-key case folding, and `validateTools` error text.
+
+### Internal & Release
+
+- Rewrote root `AGENTS.md` to match current architecture, Babbage invariants, trust boundaries, and verification commands.
+- Tightened `.github/workflows/release.yml` Linux `--version` smoke check to fail closed unless output contains `${VERSION}`.
+- Added `CGO_ENABLED=0` and stale-artifact cleanup to `Makefile` `build`/`release`/`clean` (with Windows `clean` support).
+- Pinned CUE CLI version (`v0.17.1`) in `.github/workflows/test.yml`.
+- Added extensive unit, adversarial, race, recovery, and production E2E suites across `task`, `swarm`, `worker`, `runtime`, `config`, `permissions`, `sandbox`, `signals`, `shell`, `mcp`, and `providers`.
+
+## [v1.7.0] - 2026-11-14
+
+[ v1.7.0 ]: https://github.com/fabledruns/forcefield/compare/v1.6.2...v1.7.0
+
+### Added
+
+- AMD Lemonade provider integration with runtime hardening.
+- Native web search and content retrieval tools (`internal/tools/web`).
+
+### Fixed
+
+- Test fixes for truncated Windows short-path handling and exact `.env` source-path assertions (`internal/config`, `internal/tools/filesystem`).
+
+### Internal
+
+- Go formatting cleanup across modified source files.
+
+## [v1.6.2] - 2026-11-12
+
+[ v1.6.2 ]: https://github.com/fabledruns/forcefield/compare/v1.6.1...v1.6.2
+
+### Added
+
+- Unified lazy cloud provider runtime (`internal/providers`).
+
+### Fixed
+
+- Hardened path canonicalization in dotenv and boundary tests across Windows and macOS.
+
+### Docs
+
+- Updated DodoLaunch badge link in `README.md`.
+
+## [v1.6.1] - 2026-11-11
+
+[ v1.6.1 ]: https://github.com/fabledruns/forcefield/compare/v1.6.0...v1.6.1
+
+### Added
+
+- Automated coding-agent benchmark runner (`ff bench`, `internal/bench`) with isolated workspaces and preflight validation.
+- Native `edit_file` filesystem tool with atomic commit and syntax validation.
+
+### Security & Fixed
+
+- Bounded upward `.env` discovery to Git root, eliminated global state in benchmark runner, scrubbed report metrics, and decoupled host MCP servers from benchmark workspaces.
+- Hardened workspace deletion against repo-root unlinks and fixed `doctor` test working-directory leakage.
+- Prevented `EventCancelled` drop during stream cancellation (`internal/runtime`).
+- Synchronized Windows console input pump lifecycle (`internal/tui`).
+
+### Docs
+
+- Refreshed `README.md` layout, typography, hero branding, and project badges.
+
+## [v1.6.0] - 2026-11-10
+
+[ v1.6.0 ]: https://github.com/fabledruns/forcefield/compare/v1.5.2...v1.6.0
+
+### Added
+
+- Multi-agent delegation hardening, run-scoped provider cloning, headless JSONL orchestration observability (`internal/orchevents`), and live active-agents quadrant canvas in the TUI.
+- Secure custom provider configuration and support for Google Vertex AI, Amazon Bedrock, and Azure AI.
+- Windows terminal integration, branding, and native console input pump.
+- Orchestration paste placeholders and opening animation in the TUI.
+
+### Security & Fixed
+
+- Fixed NTFS ADS bypass, IPv6 metadata access, installer checksum verification, TUI escaping, and Landlock git isolation.
+- Rejected query strings and fragments in provider base URLs; aligned `max_total_child_turns` schema ceiling and fuzz bounds to `8192`.
+- Isolated provider state and preserved base/per-agent budgets across nested delegation.
+- Hardened `orchevents` truncation, close-error latching, and partial demotion; bounded active-agents TUI rows and synced viewport height.
+- Handled end-of-string rune boundary in `internal/session`, long-line search matches, head/tail truncation visibility, and unconfigured provider visibility in the picker.
+
+### Internal & Docs
+
+- Updated required Go version to `1.26.4`, added `SECURITY.md`, `CONTRIBUTING.md`, orchestration testing guide, CI fuzz smoke (`FuzzReadEvents`), adversarial orchestration/CUE validation suites, and provider diagnostic redaction tests.
 
 ## [v1.5.2] - 2026-10-10
 

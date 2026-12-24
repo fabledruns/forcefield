@@ -27,7 +27,11 @@ all: build
 
 build:
 	@echo "Building $(BINARY_NAME)$(BINARY_EXT)..."
-	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)$(BINARY_EXT) $(CMD_PATH)
+ifeq ($(OS),Windows_NT)
+	@set CGO_ENABLED=0&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)$(BINARY_EXT) $(CMD_PATH)
+else
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)$(BINARY_EXT) $(CMD_PATH)
+endif
 
 # Run the standalone HPOV benchmark suite against the ff binary built above.
 # `ff` is measured through HPOV's built-in Forcefield profile, so no profile
@@ -50,7 +54,7 @@ coverage:
 	$(GO) tool cover -html=coverage.out
 
 coverage-gate:
-	@echo "Checking cmd coverage >=30%..."
+	@echo "Checking cmd coverage >=30%... (requires POSIX shell with awk/tr)"
 	@$(GO) test ./cmd -coverprofile=coverage_cmd.out -covermode=count
 	@pct=$$(go tool cover -func=coverage_cmd.out | awk '/total:/ {print $$3}' | tr -d '%'); \
 	echo "cmd coverage: $${pct}%"; \
@@ -72,9 +76,16 @@ cue-check:
 lint:
 	golangci-lint run
 
+ifeq ($(OS),Windows_NT)
+clean:
+	@if exist "$(BUILD_DIR)" rmdir /S /Q "$(BUILD_DIR)"
+	@if exist coverage.out del /Q coverage.out
+	@if exist coverage_cmd.out del /Q coverage_cmd.out
+else
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f coverage.out
+	rm -f coverage.out coverage_cmd.out
+endif
 
 tidy:
 	$(GO) mod tidy
@@ -85,24 +96,26 @@ install:
 ifeq ($(OS),Windows_NT)
 release:
 	@if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
-	@set GOOS=linux&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(CMD_PATH)
-	@set GOOS=linux&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 $(CMD_PATH)
-	@set GOOS=windows&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe $(CMD_PATH)
-	@set GOOS=windows&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-arm64.exe $(CMD_PATH)
-	@set GOOS=darwin&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 $(CMD_PATH)
-	@set GOOS=darwin&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 $(CMD_PATH)
+	@del /Q "$(BUILD_DIR)\$(BINARY_NAME)-*" 2>nul
+	@set CGO_ENABLED=0&& set GOOS=linux&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(CMD_PATH)
+	@set CGO_ENABLED=0&& set GOOS=linux&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 $(CMD_PATH)
+	@set CGO_ENABLED=0&& set GOOS=windows&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe $(CMD_PATH)
+	@set CGO_ENABLED=0&& set GOOS=windows&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-arm64.exe $(CMD_PATH)
+	@set CGO_ENABLED=0&& set GOOS=darwin&& set GOARCH=amd64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 $(CMD_PATH)
+	@set CGO_ENABLED=0&& set GOOS=darwin&& set GOARCH=arm64&& $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 $(CMD_PATH)
 	@python -c "import hashlib,glob,os; d=r'$(BUILD_DIR)'; files=sorted(glob.glob(os.path.join(d,'$(BINARY_NAME)-*'))); open(os.path.join(d,'checksums.txt'),'w').write(''.join(f'{hashlib.sha256(open(f,\"rb\").read()).hexdigest()}  {os.path.basename(f)}\n' for f in files))" 2>nul || python3 -c "import hashlib,glob,os; d=r'$(BUILD_DIR)'; files=sorted(glob.glob(os.path.join(d,'$(BINARY_NAME)-*'))); open(os.path.join(d,'checksums.txt'),'w').write(''.join(f'{hashlib.sha256(open(f,\"rb\").read()).hexdigest()}  {os.path.basename(f)}\n' for f in files))"
 	@echo Release artifacts in $(BUILD_DIR):
 	@type $(BUILD_DIR)\checksums.txt 2>nul || cat $(BUILD_DIR)/checksums.txt 2>nul || echo "checksums generated"
 else
 release:
 	@mkdir -p $(BUILD_DIR)
-	GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(CMD_PATH)
-	GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 $(CMD_PATH)
-	GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe $(CMD_PATH)
-	GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-arm64.exe $(CMD_PATH)
-	GOOS=darwin GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 $(CMD_PATH)
-	GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 $(CMD_PATH)
+	@rm -f $(BUILD_DIR)/$(BINARY_NAME)-*
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-amd64.exe $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-windows-arm64.exe $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-amd64 $(CMD_PATH)
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME)-darwin-arm64 $(CMD_PATH)
 	@python3 -c "import hashlib,glob,os; d='$(BUILD_DIR)'; files=sorted(glob.glob(os.path.join(d,'$(BINARY_NAME)-*'))); open(os.path.join(d,'checksums.txt'),'w').write(''.join(f'{hashlib.sha256(open(f,\"rb\").read()).hexdigest()}  {os.path.basename(f)}\n' for f in files))" 2>/dev/null || python -c "import hashlib,glob,os; d='$(BUILD_DIR)'; files=sorted(glob.glob(os.path.join(d,'$(BINARY_NAME)-*'))); open(os.path.join(d,'checksums.txt'),'w').write(''.join(f'{hashlib.sha256(open(f,\"rb\").read()).hexdigest()}  {os.path.basename(f)}\n' for f in files))" || (cd $(BUILD_DIR) && sha256sum $(BINARY_NAME)-* > checksums.txt 2>/dev/null || shasum -a 256 $(BINARY_NAME)-* > checksums.txt)
 	@echo "Release artifacts in $(BUILD_DIR):"
 	@cat $(BUILD_DIR)/checksums.txt

@@ -238,3 +238,33 @@ orchestration:
 		}
 	}
 }
+
+// TestSchemaConfigMatchesGoFields pins key Go↔CUE schema parity fixes:
+// edit_file in #ToolName, project_dir in #Config, and env-var-only web API
+// key fields (brave_api_key_env / tavily_api_key_env, never plaintext keys).
+func TestSchemaConfigMatchesGoFields(t *testing.T) {
+	raw, err := os.ReadFile(configCue)
+	if err != nil {
+		t.Fatalf("read %s: %v", configCue, err)
+	}
+	schema := string(raw)
+
+	for _, want := range []string{
+		`"edit_file"`,
+		`project_dir?:`,
+		`brave_api_key_env?:`,
+		`tavily_api_key_env?:`,
+	} {
+		if !strings.Contains(schema, want) {
+			t.Errorf("config.cue missing %q", want)
+		}
+	}
+	for _, forbid := range []string{
+		`brave_api_key?:`,
+		`tavily_api_key?:`,
+	} {
+		if strings.Contains(schema, forbid) {
+			t.Errorf("config.cue should not define plaintext secret field %q", forbid)
+		}
+	}
+}

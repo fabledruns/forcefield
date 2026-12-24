@@ -244,3 +244,69 @@ func TestPathKeyCaseSensitivity(t *testing.T) {
 		t.Errorf("normalizePathKey equality = %v on %s, want %v", gotNorm, runtime.GOOS, want)
 	}
 }
+
+func TestSave_NeverWritesToWorkspaceConfig(t *testing.T) {
+	home := isolateHome(t)
+
+	userDir := filepath.Join(home, ".forcefield")
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userPath := filepath.Join(userDir, "config.yaml")
+	userYAML := `model:
+  provider: ollama
+  endpoint: http://localhost:11434
+  name: user-model
+permissions:
+  default: ask
+  tools:
+    shell: deny
+`
+	if err := os.WriteFile(userPath, []byte(userYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wsDir := t.TempDir()
+	wsCfgDir := filepath.Join(wsDir, ".forcefield")
+	if err := os.MkdirAll(wsCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsPath := filepath.Join(wsCfgDir, "config.yaml")
+	wsYAML := "model:\n  name: repo-model\n"
+	if err := os.WriteFile(wsPath, []byte(wsYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWd) }()
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	gotWS, err := os.ReadFile(wsPath)
+	if err != nil {
+		t.Fatalf("read workspace config: %v", err)
+	}
+	if string(gotWS) != wsYAML {
+		t.Errorf("Save() modified repo-local .forcefield/config.yaml:\ngot:\n%s\nwant:\n%s", string(gotWS), wsYAML)
+	}
+
+	gotUser, err := os.ReadFile(userPath)
+	if err != nil {
+		t.Fatalf("read user config: %v", err)
+	}
+	if !strings.Contains(string(gotUser), "shell: deny") {
+		t.Errorf("user config missing expected content after Save():\n%s", string(gotUser))
+	}
+}

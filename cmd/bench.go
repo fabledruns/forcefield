@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"forcefield/internal/bench"
+	"forcefield/internal/redact"
 
 	"github.com/spf13/cobra"
 )
@@ -142,11 +143,12 @@ func runBenchCommand(cmd *cobra.Command, args []string) error {
 	}
 
 	if benchJSONOutput {
-		data, err := json.MarshalIndent(res, "", "  ")
+		sanitized := sanitizeBenchResult(res)
+		data, err := json.MarshalIndent(sanitized, "", "  ")
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(data))
+		fmt.Fprintln(cmd.OutOrStdout(), string(data))
 		return nil
 	}
 
@@ -217,6 +219,36 @@ func runBenchCommand(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 
 	return nil
+}
+
+// sanitizeBenchResult returns a shallow copy of res with credential-bearing
+// task text scrubbed before emitting JSON to stdout, matching SaveJSONReport.
+func sanitizeBenchResult(res *bench.RunResult) bench.RunResult {
+	out := *res
+	if len(res.Tasks) == 0 {
+		return out
+	}
+	tasks := make([]bench.TaskMetrics, len(res.Tasks))
+	for i, m := range res.Tasks {
+		m.FailureReason = redact.Scrub(m.FailureReason)
+		m.Diff = redact.Scrub(m.Diff)
+		m.Validation.Error = redact.Scrub(m.Validation.Error)
+		m.Validation.Stderr = redact.Scrub(m.Validation.Stderr)
+		m.Validation.Stdout = redact.Scrub(m.Validation.Stdout)
+		if len(m.Validation.CommandRuns) > 0 {
+			runs := make([]bench.CommandRun, len(m.Validation.CommandRuns))
+			for j, cr := range m.Validation.CommandRuns {
+				cr.Error = redact.Scrub(cr.Error)
+				cr.Stderr = redact.Scrub(cr.Stderr)
+				cr.Stdout = redact.Scrub(cr.Stdout)
+				runs[j] = cr
+			}
+			m.Validation.CommandRuns = runs
+		}
+		tasks[i] = m
+	}
+	out.Tasks = tasks
+	return out
 }
 
 func runBenchListCommand(cmd *cobra.Command, args []string) error {

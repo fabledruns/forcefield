@@ -599,23 +599,27 @@ func (ex *extractor) renderTable(n *html.Node) {
 }
 
 // resolveURL converts href to an absolute URL using the base URL.
+// Only http and https schemes (and relative references) are permitted;
+// javascript:, data:, vbscript:, and other non-web schemes are rejected.
 func (ex *extractor) resolveURL(href string) string {
-	if href == "" {
+	trimmed := strings.TrimSpace(href)
+	if trimmed == "" {
 		return ""
 	}
-	// Reject javascript: and data: URLs.
-	lower := strings.ToLower(strings.TrimSpace(href))
-	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") {
+	ref, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if ref.Scheme != "" && !strings.EqualFold(ref.Scheme, "http") && !strings.EqualFold(ref.Scheme, "https") {
 		return ""
 	}
 	if ex.base == nil {
-		return href
-	}
-	ref, err := url.Parse(href)
-	if err != nil {
-		return href
+		return trimmed
 	}
 	abs := ex.base.ResolveReference(ref)
+	if abs.Scheme != "" && !strings.EqualFold(abs.Scheme, "http") && !strings.EqualFold(abs.Scheme, "https") {
+		return ""
+	}
 	return abs.String()
 }
 

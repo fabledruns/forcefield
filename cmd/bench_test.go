@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,6 +73,59 @@ func TestBenchCommand_JSONOutput(t *testing.T) {
 
 	if err := benchRunCmd.RunE(benchRunCmd, []string{}); err != nil {
 		t.Fatalf("benchRunCmd.RunE error: %v", err)
+	}
+}
+
+func TestBenchCommand_JSONOutputRedactsSecrets(t *testing.T) {
+	origRunner := benchRunner
+	defer func() { benchRunner = origRunner }()
+
+	const secret = "sk-testsecretvalue1234567890abcdef"
+	origResult := &bench.RunResult{
+		RunID: "redact-json-run",
+		Tasks: []bench.TaskMetrics{
+			{
+				TaskID:        "SEC-001",
+				Name:          "Secret Scrubbing",
+				FailureReason: "auth failed with " + secret,
+				Diff:          "+key = " + secret,
+				Validation: bench.ValidationResult{
+					Error:  "err " + secret,
+					Stdout: "out " + secret,
+					Stderr: "stderr " + secret,
+					CommandRuns: []bench.CommandRun{
+						{Error: "cmd err " + secret, Stdout: "cmd out " + secret, Stderr: "cmd stderr " + secret},
+					},
+				},
+			},
+		},
+	}
+
+	benchRunner = func(opts bench.RunnerOptions) (*bench.RunResult, error) {
+		return origResult, nil
+	}
+
+	var buf bytes.Buffer
+	benchRunCmd.SetOut(&buf)
+	defer benchRunCmd.SetOut(nil)
+
+	benchJSONOutput = true
+	defer func() { benchJSONOutput = false }()
+
+	if err := benchRunCmd.RunE(benchRunCmd, []string{}); err != nil {
+		t.Fatalf("benchRunCmd.RunE error: %v", err)
+	}
+
+	out := buf.String()
+	if strings.Contains(out, secret) {
+		t.Fatalf("JSON output leaked secret value: %s", out)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("JSON output is invalid after redaction: %s", out)
+	}
+	// Ensure original RunResult was not mutated in place.
+	if !strings.Contains(origResult.Tasks[0].FailureReason, secret) {
+		t.Fatalf("sanitizeBenchResult unexpectedly mutated caller RunResult")
 	}
 }
 

@@ -73,8 +73,16 @@ jobs:
 
           ls -lh dist/
 
-          # Quick smoke test: version flag on the linux binary
-          ./dist/ff-linux-amd64 --version || true
+          # Smoke test: verify version flag succeeds and embeds the resolved version
+          version_out="$(./dist/ff-linux-amd64 --version)"
+          echo "smoke test: ${version_out}"
+          case "$version_out" in
+            *"${VERSION}"*) ;;
+            *)
+              echo "expected --version output to contain ${VERSION}, got: ${version_out}"
+              exit 1
+              ;;
+          esac
           # Verify all expected artifacts exist and are non-empty (prevent silent incomplete releases)
           for f in ff-linux-amd64 ff-linux-arm64 ff-darwin-amd64 ff-darwin-arm64 ff-windows-amd64.exe ff-windows-arm64.exe; do
             if [ ! -s "dist/$f" ]; then echo "missing or empty artifact: dist/$f"; exit 1; fi

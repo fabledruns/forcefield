@@ -109,7 +109,7 @@ var providerAddCmd = &cobra.Command{
 			return fmt.Errorf("base URL is required (--base-url)")
 		}
 
-		cfg, err := config.Load()
+		cfg, err := config.LoadUser()
 		if err != nil {
 			return err
 		}
@@ -227,7 +227,7 @@ var providerRemoveCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		cfg, err := config.Load()
+		cfg, err := config.LoadUser()
 		if err != nil {
 			return err
 		}

@@ -106,3 +106,27 @@ func TestWorkspaceManager_RetainOnFailure(t *testing.T) {
 	// Clean up temp dir
 	_ = os.RemoveAll(ws.Dir)
 }
+
+func TestCopyFile_CopiesContentAndHandlesMissingSource(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src.txt")
+	dst := filepath.Join(tmp, "nested", "dst.txt")
+	payload := []byte("deterministic copy payload\n")
+
+	if err := os.WriteFile(src, payload, 0644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := copyFile(src, dst); err != nil {
+		t.Fatalf("copyFile failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dst: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("dst content = %q, want %q", string(got), string(payload))
+	}
+	if err := copyFile(filepath.Join(tmp, "missing.txt"), filepath.Join(tmp, "out.txt")); err == nil {
+		t.Fatal("expected error when copying missing source")
+	}
+}

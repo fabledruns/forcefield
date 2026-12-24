@@ -86,18 +86,18 @@ Installs `ff.exe` to `$HOME\.local\bin` and ensures the directory is present on 
 
 ```bash
 # Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.7.0
 
 # Or via environment variable
-FORCEFIELD_VERSION=v1.0.0 sh scripts/install.sh
+FORCEFIELD_VERSION=v1.7.0 sh scripts/install.sh
 ```
 
 ```powershell
 # Windows PowerShell
-$env:FORCEFIELD_VERSION="v1.0.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
+$env:FORCEFIELD_VERSION="v1.7.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
 
 # Or from a cloned repository
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Version v1.0.0
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Version v1.7.0
 ```
 
 ### UPGRADES

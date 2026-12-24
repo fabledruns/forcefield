@@ -166,13 +166,14 @@ func (m *model) deletePlaceholderAroundCursor(isDelete bool) bool {
 	lineRunes := []rune(lines[row])
 	li := m.input.LineInfo()
 	col := li.StartColumn + li.ColumnOffset
-	if col < 0 || col > len(lineRunes) {
+	if col < 0 {
 		return false
 	}
 
 	if !isDelete {
 		// Backspace: cursor immediately after placeholder (ends with ']')
-		if col == 0 || lineRunes[col-1] != ']' {
+		idx := col - 1
+		if idx < 0 || idx >= len(lineRunes) || lineRunes[idx] != ']' {
 			return false
 		}
 		prefix := string(lineRunes[:col])
