@@ -70,6 +70,25 @@ func TestIsSensitivePath(t *testing.T) {
 		{"id_rsa ", true},
 		{"secret.key. ", true},
 		{"cert.pem..", true},
+		// Windows extended-length / device prefixes (must work on Unix and Windows)
+		{`\\?\C:\repo\.env`, true},
+		{`\\?\C:\repo\.env::$DATA`, true},
+		{`\\.\C:\repo\id_rsa`, true},
+		{`\\?\UNC\server\share\.env`, true},
+		{`\\?\C:\repo\main.go`, false},
+		// Component-based cloud credential matching (no overbroad substring hits)
+		{"my.docker.go", false},
+		{"notes.aws.md", false},
+		{"pkg/my.kube.yaml", false},
+		{"dir/.aws/credentials", true},
+		{".docker/config.json", true},
+		{"sub/.azure/tokens.json", true},
+		{"sub/.gcloud/application_default_credentials.json", true},
+		{"sub/.kube/config", true},
+		{"C:.aws/credentials", true},
+		// SSH public key filenames
+		{"id_ecdsa.pub", true},
+		{"id_dsa.pub", true},
 	}
 	for _, tc := range cases {
 		if got := IsSensitivePath(tc.path); got != tc.want {

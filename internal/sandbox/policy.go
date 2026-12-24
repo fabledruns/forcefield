@@ -249,6 +249,13 @@ func resolveJunctions(clean string) (string, error) {
 	return "", fmt.Errorf("too many links resolving %s", clean)
 }
 
+// stripNTPrefix removes the Windows NT object-manager prefix ("\??\") that
+// os.Readlink can return for NTFS junctions and mount points so workspace
+// containment compares ordinary drive paths.
+func stripNTPrefix(p string) string {
+	return strings.TrimPrefix(p, `\??\`)
+}
+
 // firstJunctionTarget scans existing path prefixes leftmost-first and
 // returns the first Readlink hit spliced with its remainder. Plain
 // symlinks never reach here (the standard resolver already handled
@@ -278,6 +285,7 @@ func firstJunctionTarget(clean string) (target, rest string, ok bool) {
 		if err != nil {
 			continue
 		}
+		link = stripNTPrefix(link)
 		if !filepath.IsAbs(link) && !isAbsLike(link) {
 			link = filepath.Join(filepath.Dir(prefix), link)
 		}

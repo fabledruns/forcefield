@@ -381,3 +381,19 @@ func TestNativeExecutor_WindowsRejectsLinuxCwdPermissiveAndStrict(t *testing.T) 
 		t.Errorf("permissive missing dir hint unexpected: %q", err.Error())
 	}
 }
+
+func TestStripNTPrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`\??\C:\workspace\sub`, `C:\workspace\sub`},
+		{`C:\workspace\sub`, `C:\workspace\sub`},
+		{`/tmp/workspace/sub`, `/tmp/workspace/sub`},
+	}
+	for _, tc := range cases {
+		if got := stripNTPrefix(tc.in); got != tc.want {
+			t.Errorf("stripNTPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

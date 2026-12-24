@@ -18,6 +18,19 @@ func IsSensitivePath(path string) bool {
 	// Windows backslashes can still be passed on Unix or in tests).
 	slashPath := strings.ReplaceAll(path, "\\", "/")
 
+	// Strip Windows extended-length / device prefixes (//?/, //./) before
+	// detecting drive letters and NTFS alternate data streams so paths like
+	// \\?\C:\repo\.env are handled identically on Windows and Unix.
+	for _, prefix := range []string{"//?/", "//./"} {
+		if strings.HasPrefix(slashPath, prefix) {
+			slashPath = slashPath[len(prefix):]
+			if len(slashPath) >= 4 && strings.EqualFold(slashPath[:4], "UNC/") {
+				slashPath = "//" + slashPath[4:]
+			}
+			break
+		}
+	}
+
 	// Strip volume name (e.g. C:) if present before inspecting streams.
 	// On Unix, filepath.VolumeName returns "" for Windows drive letters, so
 	// we explicitly detect Windows drive letters (e.g. "C:") here.
@@ -59,20 +72,30 @@ func IsSensitivePath(path string) bool {
 	}
 	// Common SSH key filenames (even outside .ssh folder)
 	switch lowerBase {
-	case "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "id_ecdsa", "id_ecdsa.pub", "id_dsa", "authorized_keys", "known_hosts":
+	case "id_rsa", "id_rsa.pub", "id_ed25519", "id_ed25519.pub", "id_ecdsa", "id_ecdsa.pub", "id_dsa", "id_dsa.pub", "authorized_keys", "known_hosts":
 		return true
 	}
-	// Cloud credentials
+	// Cloud credentials (match whole path components so files like
+	// my.docker.go are not falsely flagged).
+	parts := strings.Split(strings.TrimLeft(strings.ToLower(noVol), "/"), "/")
+	hasComponent := func(name string) bool {
+		for _, part := range parts {
+			if strings.TrimRight(part, ". ") == name {
+				return true
+			}
+		}
+		return false
+	}
 	for _, seg := range []string{".aws", ".azure", ".gcloud", ".kube", ".docker"} {
-		if strings.Contains(lowerPath, seg) {
+		if hasComponent(seg) {
 			return true
 		}
 	}
 	// Specific cloud credential files
-	if lowerBase == "credentials" && strings.Contains(lowerPath, ".aws") {
+	if lowerBase == "credentials" && hasComponent(".aws") {
 		return true
 	}
-	if lowerBase == "config" && (strings.Contains(lowerPath, ".aws") || strings.Contains(lowerPath, ".kube")) {
+	if lowerBase == "config" && (hasComponent(".aws") || hasComponent(".kube")) {
 		return true
 	}
 	if lowerBase == ".netrc" || lowerBase == ".git-credentials" {

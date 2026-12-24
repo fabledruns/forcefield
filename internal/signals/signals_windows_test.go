@@ -74,3 +74,27 @@ func TestWindows_CloseEvent_TriggersPause(t *testing.T) {
 		t.Fatalf("expected cause task.ErrPauseRequested, got %v", cause)
 	}
 }
+
+func TestWindows_RegisterConsoleCtrlHandler_ReusesCallbackSlot(t *testing.T) {
+	first := getConsoleCtrlCallback()
+	for i := 0; i < 10; i++ {
+		customSig := make(chan os.Signal, 2)
+		coord := NewCoordinator(
+			context.Background(),
+			WithSignalChannel(customSig),
+			WithGracePeriod(time.Second),
+		)
+		cleanup, err := RegisterConsoleCtrlHandler(coord)
+		if err != nil {
+			coord.Close()
+			t.Fatalf("iteration %d: RegisterConsoleCtrlHandler failed: %v", i, err)
+		}
+		if got := getConsoleCtrlCallback(); got != first {
+			cleanup()
+			coord.Close()
+			t.Fatalf("iteration %d: callback pointer changed (%v != %v)", i, got, first)
+		}
+		cleanup()
+		coord.Close()
+	}
+}
