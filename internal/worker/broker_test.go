@@ -237,11 +237,23 @@ func TestPool_RetireDuringAcquireDoesNotResurrect(t *testing.T) {
 	}()
 
 	<-started
-	if err := pool.Retire(context.Background(), "slot-race", "retired early"); err != nil {
-		t.Fatalf("Retire: %v", err)
+	retireErrCh := make(chan error, 1)
+	go func() {
+		retireErrCh <- pool.Retire(context.Background(), "slot-race", "retired early")
+	}()
+	// Wait until Retire removes the active reservation before allowing launch to continue.
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.ActiveCount() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Retire to cancel in-flight reservation")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	close(proceed)
 
+	if err := <-retireErrCh; err != nil {
+		t.Fatalf("Retire: %v", err)
+	}
 	err := <-acquireErrCh
 	if err == nil {
 		t.Fatal("expected Acquire to fail when retired during launch")

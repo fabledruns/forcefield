@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -634,4 +636,109 @@ func mustDecodeError(t *testing.T, env Envelope) ErrorPayload {
 		t.Fatalf("expected ErrorPayload, got %T", p)
 	}
 	return ep
+}
+
+func TestRunStdio_ShutdownServesFinalBrokerRPCs(t *testing.T) {
+	p2cR, p2cW := io.Pipe()
+	c2pR, c2pW := io.Pipe()
+
+	execStarted := make(chan struct{})
+	var rpcOps []BrokerOp
+	var rpcMu sync.Mutex
+	var handlerErr error
+
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- RunStdio(context.Background(), StdioConfig{
+			Stdin:         p2cR,
+			Stdout:        c2pW,
+			Stderr:        io.Discard,
+			PID:           5555,
+			BootNonce:     "shutdown-broker-nonce",
+			ShutdownGrace: 3 * time.Second,
+			Handler: func(ctx context.Context, _ FencingHeader, req ExecutePayload) ResultPayload {
+				close(execStarted)
+				<-ctx.Done()
+				caller := BrokerCallerFromContext(ctx)
+				if caller == nil {
+					handlerErr = errors.New("missing broker caller")
+					return ResultPayload{StepID: req.StepID, Success: false, Error: handlerErr.Error()}
+				}
+				bg := context.Background()
+				r1, err := caller.CallBroker(bg, BrokerRequestPayload{Op: BrokerOpReconcileUsage})
+				if err != nil || !r1.OK {
+					handlerErr = fmt.Errorf("reconcile_usage failed: resp=%+v err=%v", r1, err)
+					return ResultPayload{StepID: req.StepID, Success: false, Error: handlerErr.Error()}
+				}
+				r2, err := caller.CallBroker(bg, BrokerRequestPayload{Op: BrokerOpFinishRun})
+				if err != nil || !r2.OK {
+					handlerErr = fmt.Errorf("finish_run failed: resp=%+v err=%v", r2, err)
+					return ResultPayload{StepID: req.StepID, Success: false, Error: handlerErr.Error()}
+				}
+				return ResultPayload{StepID: req.StepID, Success: true, Summary: "unwound-cleanly"}
+			},
+		})
+		_ = c2pW.Close()
+		_ = p2cR.Close()
+	}()
+
+	client, err := NewClient(ClientConfig{
+		Reader:      c2pR,
+		Writer:      p2cW,
+		ExpectedPID: 5555,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	client.SetBrokerHandler(func(_ context.Context, _ FencingHeader, req BrokerRequestPayload) BrokerResponsePayload {
+		rpcMu.Lock()
+		rpcOps = append(rpcOps, req.Op)
+		rpcMu.Unlock()
+		return BrokerResponsePayload{OK: true}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, _, err := client.Handshake(ctx, validFencing(), HelloPayload{AgentType: "coding"}); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+
+	execErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.Execute(ctx, ExecutePayload{StepID: "final-rpcs"})
+		execErrCh <- err
+	}()
+
+	select {
+	case <-execStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for execute handler to start")
+	}
+
+	ack, err := client.Shutdown(ctx, "graceful stop")
+	if err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if ack.Reason != "graceful stop" {
+		t.Fatalf("Shutdown ack reason = %q, want %q", ack.Reason, "graceful stop")
+	}
+	if err := <-execErrCh; err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if handlerErr != nil {
+		t.Fatalf("handler final broker RPC error: %v", handlerErr)
+	}
+	rpcMu.Lock()
+	gotOps := append([]BrokerOp(nil), rpcOps...)
+	rpcMu.Unlock()
+	if len(gotOps) != 2 || gotOps[0] != BrokerOpReconcileUsage || gotOps[1] != BrokerOpFinishRun {
+		t.Fatalf("expected final broker RPCs [reconcile_usage finish_run], got %v", gotOps)
+	}
+	_ = client.Close()
+	if err := <-srvErr; err != nil {
+		t.Fatalf("RunStdio returned error: %v", err)
+	}
 }

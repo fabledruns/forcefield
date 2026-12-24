@@ -566,11 +566,22 @@ func TestPool_ConcurrentSaturationRetireCloseAll(t *testing.T) {
 		}
 
 		// Retire while Acquire has reserved the slot and is still launching.
-		if err := pool.Retire(ctx, "race-key", "retired mid-acquire"); err != nil {
-			close(releaseLaunch)
-			t.Fatalf("Retire: %v", err)
+		retireErrCh := make(chan error, 1)
+		go func() {
+			retireErrCh <- pool.Retire(ctx, "race-key", "retired mid-acquire")
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for pool.ActiveCount() != 0 {
+			if time.Now().After(deadline) {
+				close(releaseLaunch)
+				t.Fatal("timed out waiting for Retire to cancel in-flight reservation")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		close(releaseLaunch)
+		if err := <-retireErrCh; err != nil {
+			t.Fatalf("Retire: %v", err)
+		}
 
 		acqErr := <-acqErrCh
 		if acqErr == nil {

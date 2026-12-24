@@ -26,6 +26,12 @@ type PoolConfig struct {
 	Launcher      func(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error)
 }
 
+type poolSlot struct {
+	mw      *ManagedWorker
+	retired bool
+	done    chan struct{}
+}
+
 // Pool manages active ManagedWorker subprocesses keyed by assignment/slot key.
 // Because v1 RunStdio permanently binds fencing on hello, workers are spawned
 // per assignment and retired on release/error/cancel to guarantee isolation.
@@ -33,10 +39,12 @@ type Pool struct {
 	cfg      PoolConfig
 	launcher func(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error)
 
-	mu      sync.Mutex
-	closed  bool
-	active  map[string]*ManagedWorker
-	spawnWG sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	active      map[string]*poolSlot
+	spawnWG     sync.WaitGroup
 }
 
 // NewPool creates a new on-demand Pool.
@@ -60,7 +68,7 @@ func NewPool(cfg PoolConfig) *Pool {
 	return &Pool{
 		cfg:      cfg,
 		launcher: launcher,
-		active:   make(map[string]*ManagedWorker),
+		active:   make(map[string]*poolSlot),
 	}
 }
 
@@ -84,17 +92,27 @@ func (p *Pool) Acquire(ctx context.Context, key string, fencing FencingHeader, h
 		p.mu.Unlock()
 		return nil, fmt.Errorf("%w (%d)", ErrPoolFull, p.cfg.MaxWorkers)
 	}
-	// Reserve the slot before launching so concurrent Acquire calls respect MaxWorkers.
-	p.active[key] = nil
+	// Reserve the slot before launching so concurrent Acquire calls respect MaxWorkers
+	// and Retire can wait on slot.done if called while Acquire is still in flight.
+	slot := &poolSlot{done: make(chan struct{})}
+	p.active[key] = slot
 	p.spawnWG.Add(1)
 	p.mu.Unlock()
 	defer p.spawnWG.Done()
 
+	var slotClosed bool
+	closeSlotDone := func() {
+		if !slotClosed {
+			slotClosed = true
+			close(slot.done)
+		}
+	}
 	releaseReservation := func() {
 		p.mu.Lock()
-		if p.active[key] == nil {
+		if p.active[key] == slot {
 			delete(p.active, key)
 		}
+		closeSlotDone()
 		p.mu.Unlock()
 	}
 
@@ -105,7 +123,7 @@ func (p *Pool) Acquire(ctx context.Context, key string, fencing FencingHeader, h
 	}
 
 	if _, _, err := mw.Client.Handshake(ctx, fencing, hello); err != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), p.cfg.ShutdownGrace)
+		shutCtx, cancel := p.shutdownContext()
 		_ = mw.Shutdown(shutCtx, "handshake failed")
 		cancel()
 		releaseReservation()
@@ -114,21 +132,33 @@ func (p *Pool) Acquire(ctx context.Context, key string, fencing FencingHeader, h
 
 	p.mu.Lock()
 	if p.closed {
-		delete(p.active, key)
+		if p.active[key] == slot {
+			delete(p.active, key)
+		}
+		cCtx := p.closeCtx
 		p.mu.Unlock()
-		shutCtx, cancel := context.WithTimeout(context.Background(), p.cfg.ShutdownGrace)
+		shutCtx, cancel := boundedContext(cCtx, p.cfg.ShutdownGrace)
 		_ = mw.Shutdown(shutCtx, "pool closed")
 		cancel()
+		p.mu.Lock()
+		closeSlotDone()
+		p.mu.Unlock()
 		return nil, ErrPoolClosed
 	}
-	if _, stillReserved := p.active[key]; !stillReserved {
+	if slot.retired || p.active[key] != slot {
+		if p.active[key] == slot {
+			delete(p.active, key)
+		}
 		p.mu.Unlock()
 		shutCtx, cancel := context.WithTimeout(context.Background(), p.cfg.ShutdownGrace)
 		_ = mw.Shutdown(shutCtx, "retired during acquire")
 		cancel()
+		p.mu.Lock()
+		closeSlotDone()
+		p.mu.Unlock()
 		return nil, fmt.Errorf("worker pool: key %q retired during acquire", key)
 	}
-	p.active[key] = mw
+	slot.mw = mw
 	p.mu.Unlock()
 
 	return mw, nil
@@ -138,8 +168,11 @@ func (p *Pool) Acquire(ctx context.Context, key string, fencing FencingHeader, h
 func (p *Pool) Get(key string) (*ManagedWorker, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	mw := p.active[key]
-	return mw, mw != nil
+	slot := p.active[key]
+	if slot == nil || slot.mw == nil {
+		return nil, false
+	}
+	return slot.mw, true
 }
 
 // Ping checks liveness of the worker registered under key.
@@ -153,16 +186,32 @@ func (p *Pool) Ping(ctx context.Context, key string) error {
 }
 
 // Retire removes key from the pool and shuts down its worker process cleanly.
+// If an Acquire for key is currently in flight, Retire marks the reservation
+// retired and waits for Acquire to finish shutting down (or ctx cancellation).
 func (p *Pool) Retire(ctx context.Context, key, reason string) error {
-	p.mu.Lock()
-	mw, exists := p.active[key]
-	if exists {
-		delete(p.active, key)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p.mu.Unlock()
-	if !exists || mw == nil {
+	p.mu.Lock()
+	slot, exists := p.active[key]
+	if !exists || slot == nil {
+		p.mu.Unlock()
 		return nil
 	}
+	delete(p.active, key)
+	if slot.mw == nil {
+		slot.retired = true
+		done := slot.done
+		p.mu.Unlock()
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	mw := slot.mw
+	p.mu.Unlock()
 	return mw.Shutdown(ctx, reason)
 }
 
@@ -173,14 +222,47 @@ func (p *Pool) ActiveCount() int {
 	return len(p.active)
 }
 
-// CloseAll marks the pool closed and shuts down all active workers concurrently.
+func (p *Pool) shutdownContext() (context.Context, context.CancelFunc) {
+	p.mu.Lock()
+	base := p.closeCtx
+	p.mu.Unlock()
+	return boundedContext(base, p.cfg.ShutdownGrace)
+}
+
+func boundedContext(base context.Context, maxDuration time.Duration) (context.Context, context.CancelFunc) {
+	if base == nil {
+		return context.WithTimeout(context.Background(), maxDuration)
+	}
+	if dl, ok := base.Deadline(); ok && time.Until(dl) <= maxDuration {
+		return context.WithCancel(base)
+	}
+	return context.WithTimeout(base, maxDuration)
+}
+
+// CloseAll marks the pool closed and shuts down all active workers concurrently,
+// respecting ctx's deadline (capped at ShutdownGrace) for both active workers
+// and any in-flight Acquire spawns.
 func (p *Pool) CloseAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	shutCtx, cancel := boundedContext(ctx, p.cfg.ShutdownGrace)
+	defer cancel()
+
 	p.mu.Lock()
 	p.closed = true
+	if p.closeCtx == nil {
+		p.closeCtx = shutCtx
+		p.closeCancel = cancel
+	}
 	workers := make([]*ManagedWorker, 0, len(p.active))
-	for k, mw := range p.active {
-		if mw != nil {
-			workers = append(workers, mw)
+	for k, slot := range p.active {
+		if slot != nil {
+			if slot.mw != nil {
+				workers = append(workers, slot.mw)
+			} else {
+				slot.retired = true
+			}
 		}
 		delete(p.active, k)
 	}
@@ -195,14 +277,27 @@ func (p *Pool) CloseAll(ctx context.Context) error {
 		wg.Add(1)
 		go func(m *ManagedWorker) {
 			defer wg.Done()
-			if err := m.Shutdown(ctx, "pool close"); err != nil {
+			if err := m.Shutdown(shutCtx, "pool close"); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
 			}
 		}(mw)
 	}
-	wg.Wait()
-	p.spawnWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		p.spawnWG.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		mu.Lock()
+		errs = append(errs, ctx.Err())
+		mu.Unlock()
+	}
 	return errors.Join(errs...)
 }

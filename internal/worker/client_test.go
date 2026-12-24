@@ -253,3 +253,107 @@ func TestClient_EOFAndCrashWakesPendingWaiters(t *testing.T) {
 		t.Fatal("client.Done() not closed after EOF")
 	}
 }
+
+type blockingWriteCloser struct {
+	block   chan struct{}
+	unblock chan struct{}
+	io.WriteCloser
+}
+
+func (b *blockingWriteCloser) Write(p []byte) (int, error) {
+	// Allow initial hello write; block subsequent broker_busy writes until unblocked.
+	select {
+	case <-b.block:
+		<-b.unblock
+	default:
+	}
+	return b.WriteCloser.Write(p)
+}
+
+func TestClient_BrokerBusyDoesNotBlockReadLoop(t *testing.T) {
+	p2cR, p2cW := io.Pipe()
+	c2pR, c2pW := io.Pipe()
+
+	blockCh := make(chan struct{})
+	unblockCh := make(chan struct{})
+	bw := &blockingWriteCloser{
+		block:       blockCh,
+		unblock:     unblockCh,
+		WriteCloser: p2cW,
+	}
+
+	client, err := NewClient(ClientConfig{
+		Reader:      c2pR,
+		Writer:      bw,
+		ExpectedPID: 7777,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() {
+		close(unblockCh)
+		_ = client.Close()
+	}()
+
+	// Block broker handler slots so additional broker requests hit broker_busy.
+	releaseHandlers := make(chan struct{})
+	client.SetBrokerHandler(func(_ context.Context, _ FencingHeader, _ BrokerRequestPayload) BrokerResponsePayload {
+		<-releaseHandlers
+		return BrokerResponsePayload{OK: true}
+	})
+
+	// Simulate worker side: respond to hello, flood broker requests past maxConcurrentBrokerRequests,
+	// then send MsgPong and close stdout.
+	go func() {
+		fr := NewFrameReader(p2cR)
+		fw := NewFrameWriter(c2pW)
+		hello, err := fr.ReadEnvelope()
+		if err != nil {
+			return
+		}
+		f := *hello.Fencing
+		f.PID = 7777
+		f.BootNonce = "busy-test-nonce"
+		readyEnv, _ := NewEnvelope(MsgReady, hello.RequestID, 0, &f, ReadyPayload{Capabilities: []string{"stdio-v1"}})
+		_, _ = fw.WriteEnvelope(readyEnv)
+
+		// Arm writer blocking after handshake so broker_busy replies block on Write.
+		close(blockCh)
+
+		for i := 0; i < maxConcurrentBrokerRequests+brokerBusyQueueSize+4; i++ {
+			reqEnv, _ := NewEnvelope(MsgBrokerRequest, "br-"+string(rune('a'+i%26))+"-"+itoa(i), 0, &f, BrokerRequestPayload{Op: BrokerOpLoadTask})
+			_, _ = fw.WriteEnvelope(reqEnv)
+		}
+		_ = c2pW.Close()
+		_ = p2cR.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := client.Handshake(ctx, validFencing(), HelloPayload{AgentType: "coding"}); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+
+	// readLoop MUST still observe EOF and close client.Done() promptly even while
+	// outbound broker_busy writes are blocked.
+	select {
+	case <-client.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("readLoop stalled on broker_busy write and failed to observe EOF")
+	}
+	close(releaseHandlers)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

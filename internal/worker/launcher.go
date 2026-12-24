@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -46,6 +47,65 @@ type ManagedWorker struct {
 	shuttingOut bool
 }
 
+// allowedWorkerEnvKeys lists the baseline OS and Forcefield runtime variables
+// safe to pass through to worker subprocesses. Keys are stored uppercased for
+// case-insensitive matching across Windows and POSIX platforms.
+var allowedWorkerEnvKeys = map[string]struct{}{
+	"PATH":              {},
+	"HOME":              {},
+	"USERPROFILE":       {},
+	"APPDATA":           {},
+	"LOCALAPPDATA":      {},
+	"TEMP":              {},
+	"TMP":               {},
+	"TMPDIR":            {},
+	"SYSTEMROOT":        {},
+	"SYSTEMDRIVE":       {},
+	"WINDIR":            {},
+	"COMSPEC":           {},
+	"PATHEXT":           {},
+	"LANG":              {},
+	"LC_ALL":            {},
+	"LC_CTYPE":          {},
+	"TERM":              {},
+	"SSL_CERT_FILE":     {},
+	"SSL_CERT_DIR":      {},
+	"FORCEFIELD_CONFIG": {},
+	"FORCEFIELD_DIR":    {},
+	"FORCEFIELD_HOME":   {},
+	"OLLAMA_HOST":       {},
+	"LEMONADE_BASE_URL": {},
+	"GOPATH":            {},
+	"GOMODCACHE":        {},
+	"GOCACHE":           {},
+	"XDG_CONFIG_HOME":   {},
+	"XDG_CACHE_HOME":    {},
+	"XDG_DATA_HOME":     {},
+}
+
+// BuildWorkerEnv returns a filtered environment slice keeping only safe
+// baseline OS and Forcefield variables from base plus any explicitly supplied
+// extra KEY=VALUE entries. Arbitrary secrets (*_API_KEY, *_TOKEN, *_SECRET,
+// AWS_*, GITHUB_TOKEN, etc.) are never inherited.
+func BuildWorkerEnv(base []string, extra ...string) []string {
+	out := make([]string, 0, len(allowedWorkerEnvKeys)+len(extra))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, allowed := allowedWorkerEnvKeys[strings.ToUpper(k)]; allowed {
+			out = append(out, entry)
+		}
+	}
+	for _, entry := range extra {
+		if entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 // Launch spawns a worker subprocess using process.Configure -> process.Start ->
 // process.Track, wires stdio pipes exclusively for typed NDJSON IPC, and starts
 // bounded stderr draining.
@@ -83,6 +143,8 @@ func Launch(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error) {
 	}
 	if cfg.Env != nil {
 		cmd.Env = cfg.Env
+	} else {
+		cmd.Env = BuildWorkerEnv(os.Environ())
 	}
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -213,22 +275,36 @@ func (m *ManagedWorker) Shutdown(ctx context.Context, reason string) error {
 	if _, err := m.Client.Shutdown(graceCtx, reason); err != nil {
 		shutdownErr = err
 	}
-	_ = m.Client.Close()
-
-	select {
-	case <-m.done:
-		if shutdownErr != nil {
-			return shutdownErr
-		}
-		return m.waitErr
-	case <-graceCtx.Done():
+	// If Shutdown failed or graceCtx expired, kill the child and wait for it to
+	// exit BEFORE closing the client streams. Otherwise Client.Close() can block
+	// indefinitely in <-readDone on a hung child holding stdoutW open (notably
+	// with synchronous os.Pipe() on Windows).
+	if shutdownErr != nil || graceCtx.Err() != nil {
 		killErr := process.Kill(m.Cmd)
 		<-m.done
+		_ = m.Client.Close()
 		if killErr != nil {
 			return fmt.Errorf("worker shutdown forced kill: %w", killErr)
 		}
 		if shutdownErr != nil {
 			return fmt.Errorf("worker shutdown timed out (%v): killed", shutdownErr)
+		}
+		return fmt.Errorf("worker shutdown timed out: killed")
+	}
+	// Always wait for the child process to exit (killing it on grace timeout)
+	// BEFORE closing client streams. Otherwise Client.Close() can block
+	// indefinitely in <-readDone on a child holding stdoutW open (notably with
+	// synchronous os.Pipe() on Windows).
+	select {
+	case <-m.done:
+		_ = m.Client.Close()
+		return m.waitErr
+	case <-graceCtx.Done():
+		killErr := process.Kill(m.Cmd)
+		<-m.done
+		_ = m.Client.Close()
+		if killErr != nil {
+			return fmt.Errorf("worker shutdown forced kill: %w", killErr)
 		}
 		return fmt.Errorf("worker shutdown timed out: killed")
 	}

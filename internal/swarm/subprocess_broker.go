@@ -112,7 +112,7 @@ func NewTaskBrokerHandler(store *task.Store, lease *task.WorkerLease, ptID, step
 			})
 
 		case worker.BrokerOpClaimSteering:
-			recs, err := store.ClaimPendingSteering(ctx, lease.TaskID(), lease.RunID())
+			recs, err := store.ClaimPendingSteeringWithLease(ctx, lease, lease.RunID())
 			if err != nil {
 				return brokerErrResp("claim_steering_failed", err.Error())
 			}
@@ -129,7 +129,7 @@ func NewTaskBrokerHandler(store *task.Store, lease *task.WorkerLease, ptID, step
 			if p.InjectedAt.IsZero() {
 				p.InjectedAt = time.Now()
 			}
-			if err := store.RecordSteeringInjected(ctx, lease.TaskID(), p.DirectiveIDs, p.InjectedAt); err != nil {
+			if err := store.RecordSteeringInjectedWithLease(ctx, lease, p.DirectiveIDs, p.InjectedAt); err != nil {
 				return brokerErrResp("record_steering_failed", err.Error())
 			}
 			return brokerOKResp(nil)
@@ -141,7 +141,7 @@ func NewTaskBrokerHandler(store *task.Store, lease *task.WorkerLease, ptID, step
 			if err := decodeBrokerPayload(req.Data, false, &p); err != nil {
 				return brokerErrResp("malformed_message", err.Error())
 			}
-			if err := store.AcknowledgeSteering(ctx, lease.TaskID(), p.DirectiveIDs); err != nil {
+			if err := store.AcknowledgeSteeringWithLease(ctx, lease, p.DirectiveIDs); err != nil {
 				return brokerErrResp("ack_steering_failed", err.Error())
 			}
 			return brokerOKResp(nil)

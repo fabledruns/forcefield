@@ -11,7 +11,16 @@ import (
 	"sync/atomic"
 )
 
-const maxConcurrentBrokerRequests = 16
+const (
+	maxConcurrentBrokerRequests = 16
+	brokerBusyQueueSize         = 64
+)
+
+type brokerBusyReply struct {
+	reqID      string
+	handshaked bool
+	bound      FencingHeader
+}
 
 var (
 	// ErrClientClosed indicates the IPC client has been closed or its read loop exited.
@@ -73,6 +82,7 @@ type Client struct {
 	brokerCtx    context.Context
 	brokerCancel context.CancelFunc
 	brokerSem    chan struct{}
+	busyCh       chan brokerBusyReply
 	brokerWG     sync.WaitGroup
 }
 
@@ -106,8 +116,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		brokerCtx:       brokerCtx,
 		brokerCancel:    brokerCancel,
 		brokerSem:       make(chan struct{}, maxConcurrentBrokerRequests),
+		busyCh:          make(chan brokerBusyReply, brokerBusyQueueSize),
 	}
 	go c.readLoop()
+	c.brokerWG.Add(1)
+	go c.brokerBusyLoop()
 	return c, nil
 }
 
@@ -262,11 +275,14 @@ func (c *Client) readLoop() {
 					c.handleBrokerRequest(env, handshaked, bound, brokerFn)
 				}()
 			default:
-				c.sendBrokerResponse(env.RequestID, handshaked, bound, BrokerResponsePayload{
-					OK:        false,
-					ErrorCode: "broker_busy",
-					Error:     "too many concurrent broker requests",
-				})
+				// Enqueue broker_busy off readLoop into a bounded FIFO queue so
+				// bursts are delivered without dropping on healthy pipes, while
+				// a full stdin pipe can never stall readLoop from reading
+				// MsgShutdownAck, MsgResult, or EOF.
+				select {
+				case c.busyCh <- brokerBusyReply{reqID: env.RequestID, handshaked: handshaked, bound: bound}:
+				default:
+				}
 			}
 			continue
 		}
@@ -288,6 +304,22 @@ func (c *Client) readLoop() {
 		if ch != nil {
 			ch <- env
 			close(ch)
+		}
+	}
+}
+
+func (c *Client) brokerBusyLoop() {
+	defer c.brokerWG.Done()
+	for {
+		select {
+		case <-c.done:
+			return
+		case msg := <-c.busyCh:
+			c.sendBrokerResponse(msg.reqID, msg.handshaked, msg.bound, BrokerResponsePayload{
+				OK:        false,
+				ErrorCode: "broker_busy",
+				Error:     "too many concurrent broker requests",
+			})
 		}
 	}
 }

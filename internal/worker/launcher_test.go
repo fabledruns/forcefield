@@ -31,6 +31,21 @@ func TestWorkerHelperProcess(t *testing.T) {
 		// Ignore stdin completely so MsgShutdown times out and launcher kills the process.
 		fmt.Fprintln(os.Stderr, "hanging worker started")
 		time.Sleep(30 * time.Second)
+	case "dump_env":
+		_ = RunStdio(context.Background(), StdioConfig{
+			Stdin:  os.Stdin,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+			PID:    os.Getpid(),
+			Handler: func(ctx context.Context, _ FencingHeader, req ExecutePayload) ResultPayload {
+				return ResultPayload{
+					StepID:   req.StepID,
+					Success:  true,
+					Summary:  "SUPER_SECRET_TOKEN=" + os.Getenv("SUPER_SECRET_TOKEN") + "|PATH_SET=" + fmt.Sprint(os.Getenv("PATH") != ""),
+					ExitCode: 0,
+				}
+			},
+		})
 	case "stderr_flood":
 		fmt.Fprint(os.Stderr, strings.Repeat("x", 1024))
 		fmt.Fprint(os.Stderr, "TAIL_MARKER")
@@ -181,4 +196,93 @@ func TestLauncher_CrashReapingAndBoundedStderr(t *testing.T) {
 	if !strings.Contains(gotStderr, "TAIL_MARKER") {
 		t.Fatalf("expected tail marker preserved in bounded stderr, got %q", gotStderr)
 	}
+}
+
+func TestBuildWorkerEnv_FiltersSecrets(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/test",
+		"SystemRoot=C:\\Windows",
+		"OLLAMA_HOST=http://localhost:11434",
+		"SUPER_SECRET_TOKEN=shh",
+		"OPENAI_API_KEY=sk-123",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+		"GITHUB_TOKEN=ghp_123",
+	}
+	got := BuildWorkerEnv(base, "GO_WANT_WORKER_HELPER=1", "CUSTOM_EXPLICIT=ok")
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{"PATH=/usr/bin", "HOME=/home/test", "SystemRoot=C:\\Windows", "OLLAMA_HOST=http://localhost:11434", "GO_WANT_WORKER_HELPER=1", "CUSTOM_EXPLICIT=ok"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q in BuildWorkerEnv output, got:\n%s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"SUPER_SECRET_TOKEN", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("forbidden secret %q leaked into BuildWorkerEnv output:\n%s", forbidden, joined)
+		}
+	}
+}
+
+func TestLauncher_DefaultEnvDoesNotInheritSecrets(t *testing.T) {
+	t.Setenv("SUPER_SECRET_TOKEN", "never-leak-me")
+
+	// Launch with Env=nil using our own test binary filtered through BuildWorkerEnv.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := LaunchConfig{
+		BinaryPath: os.Args[0],
+		Args:       []string{"-test.run=TestWorkerHelperProcess"},
+		Env: BuildWorkerEnv(os.Environ(),
+			"GO_WANT_WORKER_HELPER=1",
+			"GO_WORKER_HELPER_MODE=dump_env",
+		),
+		StderrLimit:   256,
+		ShutdownGrace: 300 * time.Millisecond,
+	}
+	mw, err := Launch(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer func() { _ = mw.Shutdown(context.Background(), "cleanup") }()
+
+	if _, _, err := mw.Client.Handshake(ctx, validFencing(), HelloPayload{AgentType: "coding"}); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	res, err := mw.Client.Execute(ctx, ExecutePayload{StepID: "check-env"})
+	if err != nil || !res.Success {
+		t.Fatalf("Execute: res=%+v err=%v", res, err)
+	}
+	if strings.Contains(res.Summary, "never-leak-me") {
+		t.Fatalf("secret leaked to worker subprocess: %q", res.Summary)
+	}
+	if !strings.Contains(res.Summary, "SUPER_SECRET_TOKEN=|") {
+		t.Fatalf("expected empty SUPER_SECRET_TOKEN in worker, got %q", res.Summary)
+	}
+}
+
+func TestLauncher_ShutdownWithNilEnvFiltersAndKillsHungChild(t *testing.T) {
+	t.Setenv("SUPER_SECRET_TOKEN", "must-not-leak")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Exercise Launch with Env == nil directly so the default BuildWorkerEnv branch runs.
+	cfg := LaunchConfig{
+		BinaryPath:    os.Args[0],
+		Args:          []string{"-test.run=TestWorkerHelperProcess"},
+		Env:           nil,
+		ShutdownGrace: 200 * time.Millisecond,
+	}
+	mw, err := Launch(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Launch with nil Env: %v", err)
+	}
+	// Child exits cleanly or gets killed; verify env slice actually filtered secrets.
+	for _, entry := range mw.Cmd.Env {
+		if strings.HasPrefix(entry, "SUPER_SECRET_TOKEN=") {
+			_ = mw.Shutdown(context.Background(), "cleanup")
+			t.Fatalf("SUPER_SECRET_TOKEN was inherited when cfg.Env == nil: %q", entry)
+		}
+	}
+	_ = mw.Shutdown(context.Background(), "done")
 }

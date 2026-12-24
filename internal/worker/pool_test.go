@@ -73,3 +73,99 @@ func TestPool_AcquireMaxWorkersRetireCloseAll(t *testing.T) {
 		t.Fatalf("Acquire after CloseAll: got %v, want ErrPoolClosed", err)
 	}
 }
+
+func TestPool_RetireWaitsForInFlightAcquire(t *testing.T) {
+	launchStarted := make(chan struct{})
+	allowLaunch := make(chan struct{})
+	acquireDone := make(chan error, 1)
+
+	pool := NewPool(PoolConfig{
+		MaxWorkers:    2,
+		ShutdownGrace: 2 * time.Second,
+		Launcher: func(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error) {
+			close(launchStarted)
+			<-allowLaunch
+			return nil, errors.New("simulated launch failure")
+		},
+	})
+
+	go func() {
+		_, err := pool.Acquire(context.Background(), "slot-inflight", validFencing(), HelloPayload{AgentType: "coding"})
+		acquireDone <- err
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for launcher to start")
+	}
+
+	retireDone := make(chan error, 1)
+	go func() {
+		retireDone <- pool.Retire(context.Background(), "slot-inflight", "retire while acquiring")
+	}()
+
+	// Retire MUST wait while Acquire is still in flight.
+	select {
+	case err := <-retireDone:
+		t.Fatalf("Retire returned early (%v) before in-flight Acquire completed", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(allowLaunch)
+
+	select {
+	case err := <-retireDone:
+		if err != nil {
+			t.Fatalf("Retire returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Retire did not return after Acquire completed")
+	}
+
+	if err := <-acquireDone; err == nil {
+		t.Fatal("expected Acquire error from simulated launch failure")
+	}
+	if pool.ActiveCount() != 0 {
+		t.Fatalf("active=%d after Retire/Acquire, want 0", pool.ActiveCount())
+	}
+}
+
+func TestPool_CloseAllRespectsContextDeadline(t *testing.T) {
+	launchStarted := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+
+	pool := NewPool(PoolConfig{
+		MaxWorkers:    2,
+		ShutdownGrace: 5 * time.Second,
+		Launcher: func(ctx context.Context, cfg LaunchConfig) (*ManagedWorker, error) {
+			close(launchStarted)
+			<-releaseLaunch
+			return nil, errors.New("stopped")
+		},
+	})
+	defer close(releaseLaunch)
+
+	go func() {
+		_, _ = pool.Acquire(context.Background(), "slot-slow", validFencing(), HelloPayload{AgentType: "coding"})
+	}()
+
+	select {
+	case <-launchStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow Acquire to start")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := pool.CloseAll(closeCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CloseAll err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("CloseAll overshot deadline: elapsed=%v", elapsed)
+	}
+}

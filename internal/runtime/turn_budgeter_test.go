@@ -471,3 +471,93 @@ func TestTurnBudgeter_DelegatedChildContextInheritsBudgeter(t *testing.T) {
 		t.Fatalf("ReconcileUsage via childCtx: %v", err)
 	}
 }
+
+type nonOverlappingTurnBudgeter struct {
+	mu       sync.Mutex
+	active   bool
+	turnSeq  int
+	overlaps int
+	entered  chan struct{}
+}
+
+func (n *nonOverlappingTurnBudgeter) ReserveTurn(_ context.Context) (TurnReservation, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.active {
+		n.overlaps++
+		return TurnReservation{}, errors.New("overlapping active reservation on shared runID")
+	}
+	n.active = true
+	n.turnSeq++
+	idx := n.turnSeq
+	select {
+	case n.entered <- struct{}{}:
+	default:
+	}
+	return TurnReservation{TurnIndex: idx}, nil
+}
+
+func (n *nonOverlappingTurnBudgeter) ReconcileUsage(_ context.Context, _ int, _, _ int64, _ time.Duration, _ bool) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.active = false
+	return nil
+}
+
+func TestSerializedTurnBudgeter_ConcurrentChildrenNoOverlap(t *testing.T) {
+	shared := &orchestrationShared{}
+	inner := &nonOverlappingTurnBudgeter{entered: make(chan struct{}, 2)}
+
+	sb1 := &serializedTurnBudgeter{inner: inner, sem: shared.turnBudgetSem()}
+	sb2 := &serializedTurnBudgeter{inner: inner, sem: shared.turnBudgetSem()}
+
+	// Child 1 reserves a turn.
+	r1, err := sb1.ReserveTurn(context.Background())
+	if err != nil {
+		t.Fatalf("sb1.ReserveTurn: %v", err)
+	}
+
+	// Child 2 waiting on a cancelled context returns context error cleanly.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := sb2.ReserveTurn(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sb2.ReserveTurn with expiring ctx: got %v, want context.DeadlineExceeded", err)
+	}
+
+	// Child 2 waiting normally blocks until Child 1 reconciles.
+	child2Done := make(chan error, 1)
+	go func() {
+		r2, err := sb2.ReserveTurn(context.Background())
+		if err != nil {
+			child2Done <- err
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		child2Done <- sb2.ReconcileUsage(context.Background(), r2.TurnIndex, 10, 5, time.Millisecond, false)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	if err := sb1.ReconcileUsage(context.Background(), r1.TurnIndex, 8, 4, time.Millisecond, false); err != nil {
+		t.Fatalf("sb1.ReconcileUsage: %v", err)
+	}
+
+	select {
+	case err := <-child2Done:
+		if err != nil {
+			t.Fatalf("child 2 failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for child 2")
+	}
+
+	inner.mu.Lock()
+	overlaps := inner.overlaps
+	turns := inner.turnSeq
+	inner.mu.Unlock()
+	if overlaps != 0 {
+		t.Fatalf("detected %d overlapping reservations, want 0", overlaps)
+	}
+	if turns != 2 {
+		t.Fatalf("expected 2 total turns reserved, got %d", turns)
+	}
+}

@@ -25,6 +25,7 @@ type StdioConfig struct {
 	BootNonce          string
 	Handler            ExecuteHandler
 	CloseStdinOnCancel bool
+	ShutdownGrace      time.Duration
 }
 
 // NewBootNonce generates a random 128-bit hex boot nonce.
@@ -65,6 +66,10 @@ func RunStdio(ctx context.Context, cfg StdioConfig) error {
 	if cfg.Handler == nil {
 		cfg.Handler = defaultExecuteHandler
 	}
+	shutdownGrace := cfg.ShutdownGrace
+	if shutdownGrace <= 0 {
+		shutdownGrace = DefaultShutdownGrace
+	}
 
 	reader := NewFrameReader(cfg.Stdin)
 	writer := NewFrameWriter(cfg.Stdout)
@@ -86,6 +91,7 @@ func RunStdio(ctx context.Context, cfg StdioConfig) error {
 	var (
 		helloReceived bool
 		boundFencing  FencingHeader
+		shuttingDown  bool
 
 		execMu       sync.Mutex
 		activeReqID  string
@@ -125,7 +131,11 @@ func RunStdio(ctx context.Context, cfg StdioConfig) error {
 		closeBrokerWaiters()
 		execWG.Wait()
 	}
-	defer waitActive()
+	defer func() {
+		if !shuttingDown {
+			waitActive()
+		}
+	}()
 
 	sendError := func(reqID, code, msg string, fatal bool) {
 		if reqID == "" {
@@ -211,7 +221,97 @@ func RunStdio(ctx context.Context, cfg StdioConfig) error {
 				return err
 			}
 			p := payload.(ShutdownPayload)
-			waitActive()
+			shuttingDown = true
+			// Cancel the active execution so it begins unwinding and emits any
+			// final broker RPCs (e.g. reconcile_usage, finish_run), while we
+			// keep servicing MsgBrokerResponse frames until execution exits,
+			// stdin EOF, ctx cancellation, or shutdown grace expires.
+			cancelActive()
+
+			execDone := make(chan struct{})
+			go func() {
+				execWG.Wait()
+				close(execDone)
+			}()
+
+			shutdownComplete := false
+			select {
+			case <-execDone:
+				shutdownComplete = true
+			default:
+			}
+
+			if !shutdownComplete {
+				type readItem struct {
+					env     Envelope
+					payload any
+					err     error
+				}
+				inCh := make(chan readItem, 1)
+				stopRead := make(chan struct{})
+				go func() {
+					for {
+						rEnv, rPayload, rErr := reader.ReadEnvelopeDecoded()
+						select {
+						case inCh <- readItem{env: rEnv, payload: rPayload, err: rErr}:
+						case <-stopRead:
+							return
+						}
+						if rErr != nil {
+							return
+						}
+					}
+				}()
+
+				graceTimer := time.NewTimer(shutdownGrace)
+			drainLoop:
+				for {
+					select {
+					case <-execDone:
+						break drainLoop
+					case <-ctx.Done():
+						break drainLoop
+					case <-graceTimer.C:
+						break drainLoop
+					case item := <-inCh:
+						if item.err != nil {
+							break drainLoop
+						}
+						switch item.env.Type {
+						case MsgBrokerResponse:
+							if !helloReceived {
+								break drainLoop
+							}
+							if err := checkOptionalFencing(item.env); err != nil {
+								graceTimer.Stop()
+								close(stopRead)
+								closeBrokerWaiters()
+								return err
+							}
+							brokerMu.Lock()
+							ch := brokerPending[item.env.RequestID]
+							if ch != nil {
+								delete(brokerPending, item.env.RequestID)
+							}
+							brokerMu.Unlock()
+							if ch != nil {
+								ch <- item.env
+								close(ch)
+							}
+						case MsgExecute, MsgPing, MsgShutdown:
+							sendError(item.env.RequestID, "shutting_down", "worker is shutting down", false)
+						case MsgCancel:
+							if err := checkOptionalFencing(item.env); err == nil {
+								cancelActive()
+							}
+						}
+					}
+				}
+				graceTimer.Stop()
+				close(stopRead)
+			}
+
+			closeBrokerWaiters()
 			var fencingPtr *FencingHeader
 			if helloReceived {
 				f := boundFencing

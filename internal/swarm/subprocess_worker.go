@@ -208,10 +208,12 @@ func (w *SubprocessWorker) ExecuteUnit(ctx context.Context, pt *task.PersistentT
 		err error
 	}
 	resCh := make(chan execOutcome, 1)
+	execDone := make(chan struct{})
 	execCtx, cancelExec := context.WithCancel(context.Background())
 	defer cancelExec()
 
 	go func() {
+		defer close(execDone)
 		res, execErr := mw.Client.ExecuteWithID(execCtx, reqID, execPayload)
 		resCh <- execOutcome{res: res, err: execErr}
 	}()
@@ -254,6 +256,15 @@ func (w *SubprocessWorker) ExecuteUnit(ctx context.Context, pt *task.PersistentT
 			return res, nil
 		case <-waitTimer.C:
 			cancelExec()
+			retireNow()
+			// Wait (bounded) for the ExecuteWithID goroutine to exit after
+			// cancelling and retiring so cleanup never overlaps subsequent reuse.
+			joinTimer := time.NewTimer(w.Config.CancelGrace)
+			defer joinTimer.Stop()
+			select {
+			case <-execDone:
+			case <-joinTimer.C:
+			}
 		}
 		return classifyExecutionError(ctx, pt, ctxError(ctx)), nil
 	}
