@@ -46,7 +46,7 @@ cmd/ (Cobra CLI: ff, chat, run, doctor, provider, memory, task, swarm, worker, s
       └── internal/swarm/       (multi-worker Babbage orchestration, persistence, repair, broker)
 ```
 
-Read the relevant reference under `docs/` before changing a subsystem (`Index.md`, `GettingStarted.md`, `Runtime.md`, `Providers.md`, `Lemonade.md`, `Tools.md`, `Skills.md`, `Session.md`, `TUI.md`, `Command.md`, `CLI.md`, `Config.md`, `Agent.md`, `Agents.md`, `Sandbox.md`, `MCP.md`, `Recovery.md`, `Events.md`, `OrchestrationTesting.md`, `StartupOptimization.md`, `Audit.md`, `Benchmarks.md`). For Babbage task/swarm/worker internals, consult `BABBAGE_SPECIFICATION.md`.
+Read the relevant reference under `docs/` before changing a subsystem (`Index.md`, `GettingStarted.md`, `Runtime.md`, `Providers.md`, `Lemonade.md`, `Tools.md`, `Skills.md`, `Session.md`, `TUI.md`, `Command.md`, `CLI.md`, `Config.md`, `Agent.md`, `Agents.md`, `Sandbox.md`, `MCP.md`, `Recovery.md`, `Events.md`, `OrchestrationTesting.md`, `StartupOptimization.md`, `Audit.md`, `Benchmarks.md`).
 
 Note: `docs/Agents.md` documents specialized agent personas (`internal/agent`), not nested agent instructions. This root `AGENTS.md` is the only `AGENTS.md` instruction file.
 

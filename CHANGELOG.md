@@ -37,6 +37,7 @@ Changes since `v1.7.0` on `main` (target: `v1.8.0`):
 ### Internal & Release
 
 - Rewrote root `AGENTS.md` to match current architecture, Babbage invariants, trust boundaries, and verification commands.
+- Removed superseded `BABBAGE_SPECIFICATION.md`, preserved `ExitYieldedBudget = 6` in `docs/CLI.md`, updated `docs/Index.md`, refreshed `README.md` for `v1.8.0` (including all 19 catalog providers), and replaced remaining `v1.0.0` install examples with `v1.7.0`.
 - Tightened `.github/workflows/release.yml` Linux `--version` smoke check to fail closed unless output contains `${VERSION}`.
 - Added `CGO_ENABLED=0` and stale-artifact cleanup to `Makefile` `build`/`release`/`clean` (with Windows `clean` support).
 - Pinned CUE CLI version (`v0.17.1`) in `.github/workflows/test.yml`.

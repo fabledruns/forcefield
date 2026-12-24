@@ -168,6 +168,7 @@ Exit codes reflect verification, not completion:
 | 3 | retryable error |
 | 4 | needs human intervention |
 | 5 | unverified: the model finished without verification, the run was blocked (runtime-enforced stop), or a verified answer whose event log was unusable |
+| 6 | yielded budget: run hit configured turn/iteration/token budget ceiling (`ExitYieldedBudget`); task remains resumable |
 | 7 | paused: graceful pause on interrupt (SIGINT/CTRL_C); task remains resumable via `ff task resume` |
 
 ### Signal Handling & Interruption (Dual-SIGINT)

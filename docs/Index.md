@@ -15,7 +15,6 @@ You can find the index of the contents in this file.
 | [Lemonade](Lemonade.md)              | AMD Lemonade local inference integration, `SlotGuard` concurrency coordinator, diagnostics, and benchmark demo. |
 | [Benchmarks](Benchmarks.md)        | How to measure Forcefield with the standalone HPOV suite, and where its methodology lives. |
 | [Orchestration Testing](OrchestrationTesting.md) | Adversarial test suite for the multi-agent orchestration layer: invariants, discovered defects, mutation evidence, and the current test inventory. |
-| [Babbage Specification](../BABBAGE_SPECIFICATION.md) | Persistent task controller architecture: DAG lifecycle, tiered execution leases, failure recovery, and adaptive plan repair. |
 
 ## Packages
 
@@ -33,8 +32,9 @@ You can find the index of the contents in this file.
 | [Tools](Tools.md)         | `tools`     | Defines the tool framework, including tool registration, execution, and built-in tool implementations.          |
 | [MCP](MCP.md)             | `mcp`       | Exposes local MCP servers as ordinary tools: configuration, trust model, lifecycle, and doctor status.          |
 | [TUI](TUI.md)             | `tui`       | Provides the interactive terminal interface built with Bubble Tea for chatting with Forcefield.                 |
-| [Task](../BABBAGE_SPECIFICATION.md) | `internal/task` | Persistent task controller (Babbage): task persistence, DAG validation, tiered execution leases, and adaptive plan repair. |
+| [Task](CLI.md#ff-task-create-objective) | `internal/task` | Babbage persistent task controller: task persistence, DAG validation, steering queue, snapshots, and 3-tier execution/worker leases. |
 | [Swarm](OrchestrationTesting.md) | `internal/swarm` | Native swarm orchestration layer: multi-agent DAG decomposition, 3-tier advisory locking, concurrent execution, heartbeat tracking, and crash recovery. |
+| [Worker](CLI.md#ff-swarm) | `internal/worker` | Supervised NDJSON stdio worker subprocess protocol, launcher, on-demand pool, and broker client. |
 
 ## Installation
 
@@ -53,13 +53,13 @@ For pinning, manual download, building from source, and supported platforms, see
 
 ```bash
 # Pin to a version
-curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.7.0
 # Manual: download ff-<os>-<arch> (+ checksums.txt) from Releases, chmod +x, place on PATH
 ```
 
 ```powershell
 # PowerShell pin
-$env:FORCEFIELD_VERSION="v1.0.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
+$env:FORCEFIELD_VERSION="v1.7.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
 ```
 
 ## Architecture

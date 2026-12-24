@@ -31,58 +31,55 @@
 
 ---
 
-## OVERVIEW
+## Overview
 
-Forcefield is a local-first runtime for executing AI agents.
+Forcefield is a local-first AI agent harness written in Go (`module forcefield`, Go `1.26.4`). It compiles to a single static binary (`ff`) with zero accounts, zero cloud sync, and zero telemetry.
 
-It provides the complete host execution harness around a language model: deterministic tool dispatch, on-demand skill indexing, project-scoped memory, atomic session recovery, 3-state permission gating, shell execution, and provider transport abstraction. It runs as a single static binary.
+It provides the host runtime around a language model: multi-turn agent loop, tool dispatch, permission gating, on-demand skills, project-scoped memory, atomic session recovery, MCP server integration, native multi-agent orchestration, and Babbage persistent task/swarm execution.
 
-Forcefield does not require a local model. It works with local inference engines (AMD Lemonade, Ollama, LM Studio, llama.cpp) and remote API providers (Anthropic, OpenAI, Google Gemini, AWS Bedrock, Azure AI, NVIDIA NIM, Groq, Mistral, Together, OpenRouter, and OpenCode). Running models locally is optional.
+Forcefield works with local inference servers (**AMD Lemonade**, Ollama, LM Studio, llama.cpp) and remote API providers (**Nebius Token Factory**, Anthropic, OpenAI, Google Gemini, Vertex AI, AWS Bedrock, Azure AI, NVIDIA NIM, Groq, Mistral, Together, OpenRouter, and OpenCode). Running models locally is optional.
 
-| Architectural Invariant | Specification |
+| Principle | Implementation |
 | :--- | :--- |
-| **Local-First Boundary** | Zero user accounts, zero central cloud, zero telemetry, and zero outbound network traffic outside configured provider endpoints. |
-| **Single Binary** | Statically linked Go binary (`CGO_ENABLED=0`) with zero external runtime dependencies. |
-| **Provider Independence** | The runtime owns the multi-turn agent loop; providers stream single turns. Switching providers requires no harness modifications. |
-| **State Integrity** | Atomic writes via temporary files, `fsync`, and rename. Interrupted or truncated turns fail closed rather than reporting false success. |
-
-Forcefield is under active development. Runtime interfaces and schemas may evolve.
+| **Local-first** | Zero user accounts, zero cloud synchronization, zero telemetry; outbound traffic goes only to configured provider endpoints or explicitly requested web tools. |
+| **Single binary** | Static Go build (`CGO_ENABLED=0`) with minimal dependencies and fast startup. |
+| **Fail closed** | Interrupted turns, corrupt state, permission denials, headless `ask` decisions, and unavailable sandbox isolation never report false success. |
+| **Provider independence** | Providers stream one model turn; `internal/runtime` owns the multi-turn loop, tools, budgets, and sessions. |
 
 ---
 
-## CORE CAPABILITIES
+## Core Capabilities
 
-* **Deterministic Runtime Loop**: The runtime coordinates the multi-turn conversation loop. The model requests operations via structured tool calls; Forcefield validates permissions, runs the tools, and delivers results back to the model.
-* **Three-State Permission Gating**: Pre-execution authorization with `allow`, `ask`, and `deny` rules evaluated before any host action executes.
-* **Credential Redaction**: Automated detection and masking of API keys and credentials in tool arguments, outputs, error messages, persisted session files, and diagnostics (`ff doctor` never prints secret values).
-* **Atomic State and Crash Recovery**: Project-local session histories written via temp-file, `fsync`, and atomic rename. Interrupted turns record explicit state for clean recovery upon reopening.
-* **Dual Execution Backends**: Configurable native host execution or sandboxed Windows WSL execution with pinned working directories and sanitized environments.
-* **Specialised Agent Personas**: Pre-configured capability profiles (`coding`, `cyber`, `research`, `legal`, `docs`, `devops`, `general`) with isolated tool allowlists.
-* **On-Demand Skills**: Discovers and indexes Markdown skills into a minimal catalog. Full skill bodies are loaded on demand via `load_skill` without bloating base system prompt context.
-* **Bounded Output and Context Guard**: Tool outputs are individually capped (shell output capped at 2 MiB, 30s default timeout). The runtime context guard enforces a 6,000-byte head/tail result elision before history reaches the provider, alongside a 100-message sliding window and 1,000-message session limit.
-* **Bounded Subagent Delegation**: Optional hierarchical subagent execution (`delegate`) with runtime-enforced limits on call depth, concurrency, spawn count, and aggregate turns.
+- **Deterministic Runtime & Sessions**: Multi-turn loop with context guards, credential redaction (`internal/redact`), and atomic JSON persistence (`temp` + `fsync` + `rename`) under `.forcefield/sessions/`. Failed saves latch a sticky degraded state and stop further side-effecting tool calls.
+- **Native Multi-Agent Orchestration**: Opt-in bounded in-process delegation (`delegate` when `orchestration.enabled: true`) enforcing depth, concurrency, spawn-count, task-size, and aggregate turn ceilings via a serialized `TurnBudgeter`.
+- **Babbage Persistent Tasks & Swarms**: Long-running multi-run task controller (`internal/task`), multi-agent DAG swarm orchestrator (`internal/swarm`), and optional isolated subprocess worker pool (`internal/worker`) using strict NDJSON stdio IPC with a parent-owned broker, explicit `BuildWorkerEnv` allowlist, and three-tier advisory file locking (`<task-id>.lock`, `<task-id>.run.lock`, `<task-id>.<step-id>.worker.lock`).
+- **Three-State Permission Model**: `allow` / `ask` / `deny` evaluated before side effects. Boundary denials outrank every allow rule; `ask` fails closed in headless runs. Sensitive credential paths (Unix and Windows extended-length/UNC prefixes) escalate even when a tool is broadly allowed.
+- **Hardened Execution Backends**: `native` (default, no filesystem isolation), `wsl` (Windows WSL execution with pinned working directory and sanitized environment), and opt-in Linux `isolated` mode (Landlock + `no_new_privs`, fails closed when unavailable).
+- **Specialised Agent Personas**: Built-in profiles (`coding`, `cyber`, `legal`, `docs`, `research`, `devops`, `general`) with isolated tool allowlists and scoped skill catalogs.
+- **On-Demand Skills & MCP**: Only the skill catalog enters the system prompt; bodies load solely via `load_skill`. Local stdio MCP servers expose external tools through the same permission gate.
+- **Headless Observability & Recovery**: `ff run` writes bounded, redacted `.events.jsonl` logs beside sessions and integrates a cross-platform dual-SIGINT coordinator (first Ctrl+C pauses gracefully with exit code `7`; second escalates with exit code `2`).
 
 ---
 
-## INSTALLATION
+## Installation
 
-### LINUX / MACOS
+### Linux / macOS
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh
 ```
 
-The script detects OS (`linux`, `darwin`) and architecture (`amd64`, `arm64`), downloads the matching release binary, verifies its integrity against `checksums.txt`, and installs `ff` to `~/.local/bin`.
+Detects OS (`linux`, `darwin`) and architecture (`amd64`, `arm64`), verifies `checksums.txt`, and installs `ff` to `~/.local/bin` without `sudo`.
 
-### WINDOWS
+### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
 ```
 
-Installs `ff.exe` to `$HOME\.local\bin` and ensures the directory is present on the user `PATH`. Neither installer requires Administrator or `sudo` privileges.
+Installs `ff.exe` to `$HOME\.local\bin` and ensures it is on your user `PATH` without Administrator privileges.
 
-### VERSION PINNING
+### Version Pinning
 
 ```bash
 # Linux / macOS
@@ -100,350 +97,180 @@ $env:FORCEFIELD_VERSION="v1.7.0"; irm https://raw.githubusercontent.com/fabledru
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Version v1.7.0
 ```
 
-### UPGRADES
+Re-running the installer upgrades in place without touching `~/.forcefield` or session data. To uninstall, run `scripts/uninstall.sh` or `scripts/uninstall.ps1` (pass `-RemovePath` on Windows to remove `~/.local/bin` from user `PATH`).
 
-Re-run the installation command at any time.
+### Build from Source
 
-* If the targeted version is already installed, the installer reports it and exits without downloading.
-* To force reinstallation of the active version:
-  * Linux / macOS: `sh scripts/install.sh --force` (or `FORCEFIELD_FORCE=1`)
-  * Windows: `powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Force`
-* Downgrades to older releases are refused unless forced.
-* Upgrades replace the binary in place and never modify configuration (`~/.forcefield`) or session data.
-
-### UNINSTALLATION
-
-Uninstallation removes the Forcefield binary only. User configuration, memory, and project sessions remain untouched.
+Requires Go `1.26.4+`.
 
 ```bash
-# Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/uninstall.sh | sh
+git clone https://github.com/fabledruns/forcefield.git
+cd forcefield
+make build VERSION=v1.8.0
+./bin/ff --version
 ```
 
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/uninstall.ps1 | iex
+### Supported Platforms
 
-# To also remove ~/.local/bin from user PATH:
-powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -RemovePath
-```
+Release binaries are built with `CGO_ENABLED=0` and `go build -trimpath -ldflags "-s -w ..."`:
 
-### TRUST AND VERIFICATION
-
-* Installation commands fetch release assets over HTTPS directly from the GitHub repository.
-* Downloaded binaries are verified against the published `checksums.txt` SHA-256 manifest.
-* For air-gapped or audited environments, download the release archive manually, inspect the install script, and verify checksums independently.
-
-### SUPPORTED PLATFORMS
-
-Release binaries are statically compiled with `CGO_ENABLED=0` using `go build -trimpath -ldflags "-s -w"`.
-
-| Operating System | Architecture | Release Artifact |
+| OS | Architecture | Artifact |
 | :--- | :--- | :--- |
-| Linux | amd64 | `ff-linux-amd64` |
-| Linux | arm64 | `ff-linux-arm64` |
-| macOS | amd64 | `ff-darwin-amd64` |
-| macOS | arm64 | `ff-darwin-arm64` |
-| Windows | amd64 | `ff-windows-amd64.exe` |
-| Windows | arm64 | `ff-windows-arm64.exe` |
-
-### MANUAL INSTALLATION
-
-1. Download the release binary matching your platform from GitHub Releases.
-2. Rename the binary to `ff` (`ff.exe` on Windows).
-3. Move the binary into a directory on your `PATH` (e.g. `~/.local/bin`).
-4. On Linux and macOS, grant execution permissions: `chmod +x ff`.
-
-### PATH CONFIGURATION
-
-The installer scripts operate non-interactively without user prompts. When stdout is piped or `NO_COLOR` is set, ANSI colors and decoration are suppressed. Set `FORCEFIELD_ASCII=1` to force ASCII logging on standard terminals.
-
-If `ff` is not recognized after installation, restart your terminal shell or verify:
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-ff --version
-ff doctor
-```
+| Linux | `amd64`, `arm64` | `ff-linux-amd64`, `ff-linux-arm64` |
+| macOS | `amd64`, `arm64` | `ff-darwin-amd64`, `ff-darwin-arm64` |
+| Windows | `amd64`, `arm64` | `ff-windows-amd64.exe`, `ff-windows-arm64.exe` |
 
 ---
 
-## QUICK START
-
-### REQUIREMENTS
-
-Forcefield requires connectivity to a supported model provider. Ollama or local runtimes are only needed if you choose local execution.
-
-* **Local Inference**: Install AMD Lemonade, Ollama, LM Studio, or llama.cpp, and load a model:
-  ```bash
-  ollama pull ornith:9b
-  ```
-* **Cloud Inference**: Set the corresponding API key for your provider:
-  ```bash
-  export ANTHROPIC_API_KEY="your-api-key"
-  # or: export OPENAI_API_KEY="your-api-key"
-  # or: export GEMINI_API_KEY="your-api-key"
-  ```
-* **Source Builds**: Go 1.26.4+ is required only when compiling from source.
-
-### EXECUTION MODES
+## CLI Examples
 
 ```bash
-# Start interactive terminal interface
+# Interactive TUI (default) and explicit chat mode
 ff
-
-# Execute a single-turn or multi-turn task headlessly
-ff run "inspect this codebase, locate test failures, and propose fixes"
-
-# Launch conversational mode
 ff chat
-
-# Launch with a specialised agent profile
-ff --agent coding
-ff chat --agent cyber
-ff run --agent legal "review license compatibility in this repository"
-
-# Resume an existing session in the current project
 ff --resume <session-id>
+ff --agent coding
 
-# Run runtime diagnostic checks
+# One-shot headless run (writes redacted JSONL event log)
+ff run "inspect this repository and explain failing tests"
+ff run --agent legal "summarise this clause"
+
+# Diagnostics & provider management
 ff doctor
+ff provider list
+ff provider test
+ff provider add --name custom --type openai-compatible --base-url http://localhost:8000/v1 --model my-model
+
+# Project memory
+ff memory list
+ff memory add "Always run go test -race in WSL"
+
+# Babbage persistent tasks
+ff task create "Refactor auth package" --intent implementation --max-turns 30 --max-runs 10
+ff task run <task-id>
+ff task status <task-id>
+ff task steer <task-id> "preserve public API signatures"
+ff task pause <task-id> "waiting for review"
+ff task resume <task-id>
+ff task cancel <task-id> "superseded"
+ff task rearm <task-id>
+
+# Native multi-agent swarm orchestration
+ff swarm create "Build an authenticated Go HTTP server" --concurrency 3 --agent coding
+ff swarm run <project-id> --subprocess
+ff swarm status <project-id>
+ff swarm workers <project-id>
+ff swarm integration <project-id> --run
+ff swarm repair <project-id> --dry-run
+ff swarm resume <project-id>
+
+# Benchmarks (local isolated workspaces)
+ff bench list
+ff bench run --category debugging
+ff bench report [run-id]
 ```
 
-### INTERACTIVE COMMANDS
-
-Inside the interactive chat interface, use slash commands to inspect and manage runtime state:
-
-```text
-/help              Display command reference and keybindings
-/status            Display active provider, model, context budget, and registered tools
-/sessions          Browse and switch project-local conversation sessions
-/tools             List available tools and their operational parameters
-/skills            Display installed skills catalog
-/skills list       List all available skill identifiers
-/skills show <id>  Inspect full instructions for a specific skill
-/new               Start a clean session in the current workspace
-/clear             Clear the viewport transcript
-```
-
-Sessions are stored project-locally under `.forcefield/sessions/`. The `--resume` flag and `/sessions` command only surface sessions initialized within the current working directory.
+Run `ff <command> --help` for full flag details. Exit codes for `ff run` / `ff task`: `0` verified, `1` error, `2` terminal/emergency abort, `3` retryable, `4` needs human, `5` unverified, `6` yielded budget, `7` paused.
 
 ---
 
-## CONFIGURATION
+## Configuration
 
-Configuration is stored at:
-
-```text
-~/.forcefield/config.yaml
-```
-
-### EXAMPLE CONFIGURATION
+User-global configuration lives at `~/.forcefield/config.yaml` and is authoritative. Untrusted workspace-local `.forcefield/config.yaml` files are merged only through `mergeUntrustedWorkspaceConfig`, which blocks privileged fields (`permissions`, `mcp.servers`, `sandbox`, `model.endpoint`, `project_dir`, new or credential/network/auth `providers.*` fields, `agent.system_prompt`, `agents`, `tools`, `tracing.dir`, `orchestration.*`, `web.searxng_base_url`, `web.allowed_domains`, and clearing/shrinking `web.blocked_domains`). Plaintext API keys are never written to YAML (`*_env` variable names only).
 
 ```yaml
-# Model provider configuration
 model:
   provider: ollama
   endpoint: http://localhost:11434
   name: ornith:9b
 
-# Default agent persona and instructions
-agent:
-  name: default
-  system_prompt: |
-    You are Forcefield, a local-first coding agent.
-    Complete software tasks in real repositories:
-    inspect, change, run, debug, and verify.
-
-# Shell execution backend: native (default) or wsl
 sandbox:
-  executor: native
+  mode: native # native | wsl (Windows) | isolated (Linux Landlock)
 
-# Tool permissions: allow, ask, or deny
 permissions:
+  default: ask
   tools:
+    read_file: allow
     shell: ask
     write_file: ask
-    read_file: allow
+    edit_file: ask
 
-# Hierarchical orchestration (disabled by default)
 orchestration:
   enabled: false
   max_depth: 2
-  max_concurrency: 3
+  max_concurrent_children: 3
 ```
 
-### EXECUTION BACKENDS
-
-Shell execution is governed by the configured sandbox executor:
-
-* `native` (default): Runs processes directly on the host operating system with standard user permissions.
-* `wsl` (Windows only): Dispatches shell commands inside a designated Windows Subsystem for Linux (WSL) distribution with a pinned working directory and sanitized environment variables.
-  * WSL mode requires an active WSL installation. Forcefield will not silently fall back to native execution if WSL is unreachable.
-  * **Filesystem Boundary Notice**: WSL execution does not provide complete filesystem confinement. Host Windows drives remain accessible to WSL processes through `/mnt/`.
-
-For complete sandbox policies, network rules, and process supervision details, see [Sandbox Documentation](docs/Sandbox.md).
-
-### SUBAGENT DELEGATION LIMITS
-
-Multi-agent delegation is disabled by default. When enabled (`orchestration.enabled: true`), the runtime exposes the `delegate` tool to allow parent agents to spawn child runs for discrete subtasks.
-
-To ensure deterministic safety and prevent unbounded recursion, the runtime enforces hard constraints at the invocation site:
-* Maximum delegation call depth (`max_depth`).
-* Maximum simultaneous child agents (`max_concurrency`).
-* Aggregate turn limits, task-size boundaries, and per-run spawn caps.
-
-See [Configuration Reference](docs/Config.md), [Events Specification](docs/Events.md), and [Orchestration Testing](docs/OrchestrationTesting.md).
+Config schemas are validated in both Go (`internal/config`) and CUE (`cue/`). See [Config Reference](docs/Config.md).
 
 ---
 
-## BUILT-IN TOOLS
+## Built-In Tools
 
-The runtime provides a built-in suite of deterministic local tools:
+Tools are deterministic local actions bounded by timeouts, output caps, and permission checks:
 
-| Tool | Category | Operational Bounds & Safeguards |
-| :--- | :--- | :--- |
-| `read_file` | Filesystem | Reads text files; refuses files larger than 5 MiB. |
-| `write_file` | Filesystem | Writes or overwrites workspace files with path validation. |
-| `list_files` | Filesystem | Lists directory trees; capped at 500 entries per call. |
-| `pwd` | Shell | Returns current working directory. |
-| `shell` | Shell | Runs command under configured executor. Output capped at 2 MiB (lines capped at 256 KiB); 30s default timeout (configurable up to 300s). |
-| `shell_job` | Shell | Background process execution; poll, list, or cancel by job ID. Max 4 concurrent jobs, 1 MiB buffer, 300s lifetime. |
-| `search_files` | Search | Bounded recursive pattern search. Skips lockfiles, binaries, and build directories (`node_modules`, `.git`, `dist`, `target`, `vendor`, `.next`, `__pycache__`). |
-| `search_code` | Search | Fast regex search using `ripgrep` (`rg` CLI argv, never shell). Falls back to built-in search if `rg` is not on `PATH`. |
-| `find_files` | Search | Path globbing and substring matching; returns up to 50 paths. |
-| `git` | Version Control | Read-only inspection (`status`, `diff`, `log`). Disables external textconv filters and `core.fsmonitor` hooks. Max 256 KiB output. |
-| `secret_scan` | Security | Scans target file or text for credentials, tokens, and private keys. Max 50 findings. |
-| `load_skill` | Runtime | Loads the Markdown body of an assigned skill from `~/.forcefield/skills/`. |
-| `memory` | Runtime | Manages persistent project memory (`~/.forcefield/memory/`). Prompts capped at 200 entries or 8 KiB. |
-| `delegate` | Orchestration | Spawns a bounded child agent for subtasks. Active only when orchestration is enabled. |
-
-For tool development and parameter schemas, see [Tools Documentation](docs/Tools.md).
+- **Filesystem & Editing**: `read_file` (5 MiB cap), `write_file`, `edit_file` (atomic replace), `list_files` (500 entries).
+- **Shell & Background Jobs**: `pwd`, `shell` (2 MiB cap, 30s default / 300s max), `shell_job` (max 4 concurrent jobs, bounded pipe drains).
+- **Search & Git**: `search_files`, `search_code` (`rg` argv with built-in fallback), `find_files`, read-only `git` (`status`, `diff`, `log` with neutralized hooks/filters).
+- **Security & Web**: `secret_scan`, native web search/retrieval (strict `http`/`https` URL scheme allowlist).
+- **Runtime & Orchestration**: `load_skill`, `memory`, `delegate` (only when `orchestration.enabled: true`).
 
 ---
 
-## SUPPORTED PROVIDERS
+## Supported Providers
 
-Forcefield abstracts provider wire protocols behind a unified streaming interface (`providers.ModelProvider`). Adapters negotiate features (streaming, tool calls, reasoning tokens, and context limits) dynamically through explicit capability metadata.
+| Provider | Scope | Default Endpoint | Key Env / Auth |
+| :--- | :--- | :--- | :--- |
+| AMD Lemonade | Local | `http://localhost:13305/api/v1` | None (SlotGuard coordinator) |
+| Ollama | Local | `http://localhost:11434` | None |
+| llama.cpp | Local | `http://localhost:9931/v1` | None |
+| LM Studio | Local | `http://localhost:1234/v1` | None |
+| Nebius Token Factory | Cloud | `https://api.tokenfactory.nebius.com/v1` | `NEBIUS_API_KEY` |
+| Anthropic | Cloud | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| OpenAI | Cloud | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| Google Gemini | Cloud | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
+| Google Vertex AI | Cloud | Deployment-scoped | Application Default Credentials |
+| Amazon Bedrock | Cloud | AWS Region-scoped | Standard AWS credential chain |
+| Azure AI | Cloud | Resource-scoped | `AZURE_OPENAI_API_KEY` |
+| xAI | Cloud | `https://api.x.ai/v1` | `XAI_API_KEY` |
+| NVIDIA NIM | Cloud | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` |
+| Groq | Cloud | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| Mistral AI | Cloud | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| Together AI | Cloud | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` |
+| OpenRouter | Cloud | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| OpenCode Zen | Cloud | `https://opencode.ai/zen/v1` | `OPENCODE_API_KEY` |
+| OpenCode Go | Cloud | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` |
 
-| Provider | Scope | Default Endpoint | Authentication | Default / Sample Models |
-| :--- | :--- | :--- | :--- | :--- |
-| AMD Lemonade | Local | `http://localhost:13305/api/v1` | None | Local downloaded models (`Qwen2.5-Coder-3B-Instruct-GGUF`) |
-| Ollama | Local | `http://localhost:11434` | None | `ornith:9b` |
-| llama.cpp | Local | `http://localhost:9931/v1` | None | Dynamic (`llama-server --alias`) |
-| LM Studio | Local | `http://localhost:1234/v1` | None | `local-model` (active loaded model) |
-| Anthropic | Cloud | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5`, `claude-haiku-4-5` |
-| OpenAI | Cloud | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `gpt-4o`, `gpt-4o-mini` |
-| Google Gemini | Cloud | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` | `gemini-2.5-flash`, `gemini-2.5-pro` |
-| Google Vertex AI | Cloud | Deployment-scoped | Application Default Credentials (ADC) | `gemini-2.5-flash`, `gemini-2.5-pro` |
-| Amazon Bedrock | Cloud | AWS Region-scoped | Standard AWS Credential Chain | Configured via `providers.<id>.models` |
-| Azure AI | Cloud | Resource-scoped | `AZURE_OPENAI_API_KEY` | Deployment-scoped model names |
-| NVIDIA NIM | Cloud | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b` |
-| Groq | Cloud | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
-| Mistral AI | Cloud | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | `mistral-large-latest`, `mistral-small-latest` |
-| Together AI | Cloud | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
-| Nebius Token Factory | Cloud | `https://api.tokenfactory.nebius.com/v1` | `NEBIUS_API_KEY` | Dynamic model discovery |
-| OpenRouter | Cloud | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `openrouter/auto` |
-| OpenCode | Cloud | `https://opencode.ai/zen/v1` | `OPENCODE_API_KEY` | Zen and Go subscription models |
-
-For provider configuration details, see [Providers Reference](docs/Providers.md).
-
----
-
-## DOCUMENTATION
-
-Architecture guides and reference manuals are organized under [`docs/`](docs/Index.md):
-
-### GUIDES
-
-* [Getting Started](docs/GettingStarted.md): Setup, provider configuration, and running initial sessions.
-* [CLI Reference](docs/CLI.md): Command-line flags and argument reference for `ff`, `ff run`, and `ff chat`.
-* [Configuration Reference](docs/Config.md): Full YAML specification for models, providers, agents, permissions, and tools.
-* [Command Reference](docs/Command.md): Interactive slash command specifications and TUI shortcuts.
-* [Terminal Interface (TUI)](docs/TUI.md): Bubble Tea architecture, telemetry canvas, and state machines.
-* [Events and Telemetry Log](docs/Events.md): JSONL run-evidence log schema, correlation, and file semantics.
-* [Hardening and Audit Record](docs/Audit.md): Forensic audit findings, boundary tests, and security design decisions.
-* [Crash Recovery and Supervision](docs/Recovery.md): Process-tree supervisory contracts and shutdown guarantees.
-* [Performance and Benchmarks](docs/Benchmarks.md): HPOV benchmark suite methodology, latency, and resource metrics.
-* [Orchestration Testing](docs/OrchestrationTesting.md): Adversarial test inventory covering multi-agent limits.
-
-### ARCHITECTURE
-
-* [Runtime Coordination](docs/Runtime.md): Event flow, multi-turn loop lifecycle, context guards, and cancellation mechanics.
-* [Model Providers](docs/Providers.md): Interface contracts, capability negotiation, and transport adapters.
-* [AMD Lemonade Integration](docs/Lemonade.md): Dedicated local inference adapter, SlotGuard concurrency coordinator, and diagnostics.
-* [Tools Framework](docs/Tools.md): Registration, execution policies, output elision, and error classification.
-* [Sandbox and Shell Execution](docs/Sandbox.md): Host isolation boundaries, WSL configuration, and environment hygiene.
-* [Session and Crash Recovery](docs/Session.md): Atomic persistence, history compaction, and recovery invariants.
-* [Skills Architecture](docs/Skills.md): Discovery mechanisms, on-demand catalog indexing, and storage layouts.
-* [Specialised Agents](docs/Agents.md): Built-in personas, capability models, and tool-filtering isolation.
-* [Model Context Protocol (MCP)](docs/MCP.md): Integration and lifecycle management for local MCP tool servers.
+See [Providers Reference](docs/Providers.md) and [AMD Lemonade Integration](docs/Lemonade.md).
 
 ---
 
-## DEVELOPMENT
+## Documentation
 
-### BUILD FROM SOURCE
+Browse all guides and architecture references in [`docs/`](docs/Index.md):
+
+- **Guides**: [Getting Started](docs/GettingStarted.md) · [CLI](docs/CLI.md) · [Configuration](docs/Config.md) · [Commands](docs/Command.md) · [TUI](docs/TUI.md) · [Events](docs/Events.md) · [Recovery](docs/Recovery.md) · [Audit](docs/Audit.md) · [Benchmarks](docs/Benchmarks.md) · [Orchestration Testing](docs/OrchestrationTesting.md)
+- **Architecture**: [Runtime](docs/Runtime.md) · [Providers](docs/Providers.md) · [Lemonade](docs/Lemonade.md) · [Tools](docs/Tools.md) · [Sandbox](docs/Sandbox.md) · [Session](docs/Session.md) · [Skills](docs/Skills.md) · [Agents](docs/Agents.md) · [MCP](docs/MCP.md) · [Startup Optimization](docs/StartupOptimization.md)
+
+---
+
+## Development & Verification
 
 ```bash
-# Clone repository
-git clone https://github.com/fabledruns/forcefield.git
-cd forcefield
-
-# Compile binary
-go build -o ff .
-
-# Windows PowerShell:
-# go build -o ff.exe .
-
-# Verify build
-./ff --version
-```
-
-### VERIFICATION
-
-```bash
-# Execute test suite
-go test ./...
-
-# Run static analysis
+go build ./...
 go vet ./...
-
-# Format source files
-gofmt -w .
+go test ./...
+go test -race ./...      # run in WSL Linux if host Windows GCC cannot link -race
+make coverage-gate       # cmd coverage >= 30% (POSIX shell)
+make cue-check           # validate CUE config schemas
 ```
 
-### REPOSITORY STRUCTURE
-
-```text
-forcefield/
-├── cmd/
-│   └── ff/                  # Binary entrypoint
-├── internal/
-│   ├── agent/               # Agent definitions, system prompts, and persona registry
-│   ├── command/             # Interactive slash command parsers and handlers
-│   ├── config/              # YAML configuration loading, merging, and validation
-│   ├── orchevents/          # JSONL orchestration event stream and telemetry
-│   ├── permissions/         # Three-state tool authorization engine
-│   ├── providers/           # Universal LLM transport adapters and service catalog
-│   ├── runtime/             # Multi-turn agent loop coordinator and context manager
-│   ├── sandbox/             # Native and WSL shell execution backends
-│   ├── session/             # Atomic JSON session persistence and compaction
-│   ├── skills/              # Skill catalog discovery and on-demand loader
-│   ├── tools/               # Deterministic local tool implementations and limits
-│   └── tui/                 # Bubble Tea terminal interface, canvas, and styles
-├── docs/                    # Architectural documentation and guides
-├── examples/
-│   └── skills/              # Reference skill definitions
-└── scripts/                 # Platform installers and verification suites
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [AGENTS.md](AGENTS.md) for architecture rules and repository conventions.
 
 ---
 
-## LICENSE
+## License
 
-Forcefield is licensed under the [Apache License 2.0](LICENSE).
+Apache License 2.0 — see [LICENSE](LICENSE).
 
-A project of superprime™.
-
-Some parts of the TUI are inspired by the Crush project by Charm™.
+A project of superprime™. Some parts of the TUI are inspired by Crush by Charm™.

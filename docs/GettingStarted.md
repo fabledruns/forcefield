@@ -30,9 +30,9 @@ Supports `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`. The insta
 Pin to a version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.sh | sh -s -- --version v1.7.0
 # or
-FORCEFIELD_VERSION=v1.0.0 sh scripts/install.sh
+FORCEFIELD_VERSION=v1.7.0 sh scripts/install.sh
 ```
 
 ### Windows
@@ -44,7 +44,7 @@ irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install
 Installs to `$HOME\.local\bin` and adds it to your **user** `PATH` (no admin). Pin a version:
 
 ```powershell
-$env:FORCEFIELD_VERSION="v1.0.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
+$env:FORCEFIELD_VERSION="v1.7.0"; irm https://raw.githubusercontent.com/fabledruns/forcefield/main/scripts/install.ps1 | iex
 ```
 
 Run the installer again to upgrade in place. Both installers are safe to run multiple times and never touch `~/.forcefield`.
