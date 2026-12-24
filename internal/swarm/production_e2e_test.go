@@ -302,7 +302,7 @@ func TestProductionE2E_SubprocessShutdownBrokerRPCs(t *testing.T) {
 		t.Fatalf("Load task: %v", err)
 	}
 	if loaded.Usage.TotalTokens != 50 {
-		t.Fatalf("expected reconciled tokens=50 from shutdown broker RPC, got %d", loaded.Usage.TotalTokens)
+		t.Fatalf("expected reconciled tokens=50 from shutdown broker RPC, got %d (res=%+v err=%v runs=%+v usage=%+v)", loaded.Usage.TotalTokens, res, execErr, loaded.Runs, loaded.Usage)
 	}
 	if len(loaded.Runs) == 0 || loaded.Runs[len(loaded.Runs)-1].Summary != "reconciled during shutdown" {
 		t.Fatalf("expected finish_run summary persisted during shutdown, got runs=%+v", loaded.Runs)
